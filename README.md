@@ -32,7 +32,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\Windows-Serve
 Expected SHA-256 (`v1.0.0`):
 
 ```text
-DCCF3AA25038CAFB46C53CE11D62E2927862A8499600893A27D785DE9FAE06B9
+59DE5F7C9EDC9D33695407DE5D242DB72084D520950AEBA7A2512C38FA9CDE08
 ```
 
 ### 3. Common Modes (after downloading to `$env:TEMP\Windows-Server-2022.ps1`)
@@ -45,7 +45,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\Windows-Serve
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\Windows-Server-2022.ps1" -Apply
 
 # Strict hardening (verify legacy SMB/NTLM/TLS compatibility and critical workloads first)
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\Windows-Server-2022.ps1" -Apply -EnforceStrictAuth -HardenTls -EnableNetworkProtection
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\Windows-Server-2022.ps1" -Apply -EnforceStrictAuth -EnforceTls12Plus -EnableExploitProtection -NetworkProtection Enabled
 
 # Roll back the most recent -Apply run (restores registry manifest, secpol, auditpol, firewall, and local GPO)
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\Windows-Server-2022.ps1" -Rollback Latest
@@ -78,18 +78,21 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\Windows-Serve
 | `-AuditOnly` | Read-only audit only (**0 changes**) |
 | `-Apply` | Enforce Server 2022 baseline after creating an ACL-locked backup |
 | `-Rollback Latest` (or path) | Revert registry manifest, secpol, auditpol, firewall, and local GPO from backup |
-| `-Profile Auto\|MemberServer\|DomainController` | Override automatic role detection |
+| `-Profile Auto\|MemberServer\|DomainController\|LabCyberPatriot` | Override automatic server role detection (default `Auto`) |
 | `-EnforceStrictAuth` | Enforce NTLMv2-only (`LmCompatibilityLevel=5`), required SMB server/client signing, and LDAP signing |
-| `-RequireSmbEncryption` | Require SMB3 encryption (opt-in; verify no legacy SMB2/Samba clients) |
-| `-HardenTls` | Disable SSL 2.0/3.0, TLS 1.0/1.1, RC4/DES/3DES/MD5 and enable TLS 1.2/1.3 in SCHANNEL |
-| `-EnableNetworkProtection` | Switch Defender Network Protection from `AuditMode` to `Enabled` |
+| `-EnforceStrictWorkgroupUac` | Also apply `LocalAccountTokenFilterPolicy=0` + `FilterAdministratorToken=1` on standalone workgroup servers |
+| `-EnableSmbEncryption` | Require SMB3 encryption (add `-AllowUnencryptedSmbFallback` to avoid dropping legacy SMB2/Samba clients) |
+| `-EnforceTls12Plus` | Disable SSL 2.0/3.0, TLS 1.0/1.1, RC4/DES/3DES/MD5 and enable TLS 1.2/1.3 in SCHANNEL |
+| `-EnforceKerberosAesOnly` | Restrict Kerberos encryption types to AES128/AES256 only |
+| `-NetworkProtection AuditMode\|Enabled\|Skip` | Control Defender Network Protection mode (default `AuditMode`) |
 | `-EnableExploitProtection` | Enable system DEP, CFG, SEHOP, BottomUp, and HighEntropy ASLR |
+| `-BlockRestrictedAdmin` / `-AllowRestrictedAdmin` | Explicitly control `DisableRestrictedAdmin` (default leaves it untouched unless already `0`) |
 | `-DisableNetBios` | Disable NetBIOS over TCP/IP (auto-checks DC self-DNS before applying) |
 | `-AllowAutoRebootUpdates` | Switch server Windows Update policy from `AUOptions=3` to `4` |
-| `-GpoScope DefaultPoliciesOnly\|None` | Control PDC Default Domain Policy & local `Registry.pol` reconciliation |
+| `-EnableDefenderCloudSamples` | Allow Defender cloud sample submission (default is DLP-safe `NeverSend`) |
+| `-GpoScope LocalOnly\|DefaultPoliciesOnly\|None` | Control local `Registry.pol` reconciliation and PDC Default Domain Policy updates (default `LocalOnly`) |
 | `-KeepServices` / `-SkipFeatures` / `-SkipUserFlags` | Skip disabling risky services, uninstalling legacy features, or adjusting account flags |
-| `-Force` | Allow running on a workstation (`ProductType=1`) intentionally |
-| `-NoLog` | Do not write report files under `%ProgramData%\WindowsServer2022Defense` |
+| `-SkipAudit` / `-Force` / `-NoLog` / `-RevealSecrets` | Skip audit before dry-run/apply, override workstation guard, disable report file, or unmask redacted audit secrets |
 
 ---
 

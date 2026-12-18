@@ -20,7 +20,7 @@
   # Run on a brand-new Windows Server 2022 machine (no other downloads required):
   [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
   $p = "$env:TEMP\Windows-Server-2022.ps1"
-  Invoke-WebRequest 'https://raw.githubusercontent.com/jyu6058-eng/windows-server-2022/main/Windows-Server-2022.ps1' -UseBasicParsing -OutFile $p
+  Invoke-WebRequest 'https://raw.githubusercontent.com/jyu6058-eng/windows-server-2022-neon/main/Windows-Server-2022.ps1' -UseBasicParsing -OutFile $p
   powershell.exe -NoProfile -ExecutionPolicy Bypass -File $p
 
 .EXAMPLE
