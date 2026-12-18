@@ -64,7 +64,7 @@ jobs:
           $p = Join-Path $PWD 'Windows-Server-2022.ps1'
           $t = $null; $e = $null
           $ast = [System.Management.Automation.Language.Parser]::ParseFile($p, [ref]$t, [ref]$e)
-          $fnNames = @('Write-Log','Open-RegKey','Get-RegValSafe','ConvertTo-DWordInt32','ConvertTo-RegKind','Test-RegValuesEqual','Build-HardenedUserRights','Repair-PolFile','Get-FileSha256')
+          $fnNames = @('Write-Log','Format-RegDisplay','Read-PolEntries','Write-PolEntries','Open-RegKey','Get-RegValSafe','ConvertTo-DWordInt32','ConvertTo-RegKind','Test-RegValuesEqual','Build-HardenedUserRights','Repair-PolFile','Get-FileSha256')
           $script:LogLines = New-Object System.Collections.Generic.List[string]
           $script:LogFile = $null
           foreach ($f in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and ($fnNames -contains $n.Name) }, $true)) {
@@ -92,6 +92,8 @@ jobs:
 
           $tmpPol = Join-Path $env:TEMP ("ws2022-ci-" + [guid]::NewGuid().ToString('N') + '.pol')
           $tmpBad = Join-Path $env:TEMP ("ws2022-ci-bad-" + [guid]::NewGuid().ToString('N') + '.pol')
+          $backupDir = Join-Path $env:TEMP ("ws2022-ci-bak-" + [guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $backupDir -Force | Out-Null
           try {
               $enc = [Text.Encoding]::Unicode
               $ms = New-Object IO.MemoryStream
@@ -119,7 +121,7 @@ jobs:
               if (@(Repair-PolFile -PolPath $tmpPol).Count -ne 0) { throw 'Repair-PolFile not idempotent' }
               if (@(Repair-PolFile -PolPath $tmpBad).Count -ne 0) { throw 'Repair-PolFile failed truncated test' }
           } finally {
-              Remove-Item -LiteralPath $tmpPol,$tmpBad -Force -ErrorAction SilentlyContinue
+              Remove-Item -LiteralPath $tmpPol,$tmpBad,$backupDir -Recurse -Force -ErrorAction SilentlyContinue
           }
           Write-Host 'ALL UNIT TESTS PASSED'
 
