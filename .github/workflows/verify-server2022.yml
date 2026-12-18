@@ -128,20 +128,23 @@ jobs:
       - name: Live read-only audit on Windows Server 2022 (no -Force needed)
         shell: powershell
         run: |
-          $out = & .\Windows-Server-2022.ps1 -AuditOnly -NoLog 2>&1
+          $out = & .\Windows-Server-2022.ps1 -AuditOnly -NoLog *>&1
           $ec = $LASTEXITCODE
           $errs = @($out | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] })
-          $out | ForEach-Object { Write-Host $_ }
+          $lines = @($out | ForEach-Object { "$_" })
+          $lines | ForEach-Object { Write-Host $_ }
           Write-Host "SERVER2022_AUDIT_EXIT=$ec PS_ERRS=$($errs.Count)"
           if ($errs.Count -gt 0) { $errs | ForEach-Object { Write-Error $_ }; exit 1 }
-          if (-not ($out | Where-Object { $_ -match 'Server 2022 Audit Totals:' })) { Write-Error 'Missing audit totals line'; exit 1 }
+          if (-not ($lines | Where-Object { $_ -match 'Server 2022 Audit Totals:' })) { Write-Error 'Missing audit totals line'; exit 1 }
 
       - name: Live read-only dry-run preview on Windows Server 2022
         shell: powershell
         run: |
-          $out = & .\Windows-Server-2022.ps1 -SkipAudit -NoLog 2>&1
+          $out = & .\Windows-Server-2022.ps1 -SkipAudit -NoLog *>&1
           $ec = $LASTEXITCODE
           $errs = @($out | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] })
+          $lines = @($out | ForEach-Object { "$_" })
           Write-Host "SERVER2022_DRY_EXIT=$ec PS_ERRS=$($errs.Count)"
-          $out | Where-Object { $_ -match 'DRY RUN complete:|\[FAILED\]|Profile:|Server 2022' } | ForEach-Object { Write-Host $_ }
+          $lines | Where-Object { $_ -match 'DRY RUN complete:|\[FAILED\]|Profile:|Server 2022' } | ForEach-Object { Write-Host $_ }
           if ($ec -ne 0 -or $errs.Count -gt 0) { $errs | ForEach-Object { Write-Error $_ }; exit 1 }
+          if (-not ($lines | Where-Object { $_ -match 'DRY RUN complete: 0 changes were made' })) { Write-Error 'Missing dry-run completion line'; exit 1 }
