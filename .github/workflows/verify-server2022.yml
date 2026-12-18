@@ -1,0 +1,145 @@
+name: Verify Windows Server 2022 Script
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-server-2022:
+    runs-on: windows-2022
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Static AST, pure-ASCII, zero-download, and no-workstation-bloat checks
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $p = Join-Path $PWD 'Windows-Server-2022.ps1'
+
+          $tokens = $null; $errs = $null
+          $ast = [System.Management.Automation.Language.Parser]::ParseFile($p, [ref]$tokens, [ref]$errs)
+          Write-Host "AST_ERRORS=$($errs.Count) TOKENS=$($tokens.Count) LINES=$((Get-Content $p).Count)"
+          if ($errs.Count -gt 0) { $errs | ForEach-Object { Write-Error $_ }; exit 1 }
+
+          $rawBytes = [IO.File]::ReadAllBytes($p)
+          $nonAscii = @($rawBytes | Where-Object { $_ -gt 127 }).Count
+          Write-Host "BYTES=$($rawBytes.Length) NON_ASCII=$nonAscii"
+          if ($nonAscii -gt 0) { Write-Error "Found $nonAscii non-ASCII bytes"; exit 1 }
+
+          $bannedBare = @('secedit','secedit.exe','auditpol','auditpol.exe','netsh','netsh.exe','wevtutil','wevtutil.exe','bcdedit','bcdedit.exe','gpupdate','gpupdate.exe','net','net.exe','sfc','sfc.exe','reg','reg.exe','wmic','wmic.exe','icacls','icacls.exe','sc','sc.exe','vssadmin','vssadmin.exe','cmd','cmd.exe','dism','dism.exe')
+          $bare = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true) | Where-Object {
+              $cn = $_.GetCommandName()
+              $cn -and ($bannedBare -contains $cn.ToLowerInvariant())
+          })
+          Write-Host "BARE_TOOL_HITS=$($bare.Count)"
+          if ($bare.Count -gt 0) { $bare | ForEach-Object { Write-Error "Bare tool L$($_.Extent.StartLineNumber): $($_.GetCommandName())" }; exit 1 }
+
+          $netCmds = @('invoke-webrequest','iwr','invoke-restmethod','irm','curl','curl.exe','wget','start-bitstransfer')
+          $netHits = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true) | Where-Object {
+              $cn = $_.GetCommandName()
+              $cn -and ($netCmds -contains $cn.ToLowerInvariant())
+          })
+          Write-Host "NET_CMD_HITS=$($netHits.Count)"
+          if ($netHits.Count -gt 0) { Write-Error "Script must not download external resources at runtime"; exit 1 }
+
+          $raw = [IO.File]::ReadAllText($p)
+          foreach ($pat in 'Remove-AppxPackage','Google\\Chrome','Mozilla\\Firefox','Office\\16\.0','OneDrive','Xbox') {
+              if ($raw -match $pat) { Write-Error "Found unexpected workstation pattern: $pat"; exit 1 }
+          }
+
+          $sha = ([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($rawBytes)) -replace '-', '')
+          Write-Host "SHA256=$sha"
+
+      - name: Isolated unit tests for core helper functions
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $p = Join-Path $PWD 'Windows-Server-2022.ps1'
+          $t = $null; $e = $null
+          $ast = [System.Management.Automation.Language.Parser]::ParseFile($p, [ref]$t, [ref]$e)
+          $fnNames = @('Write-Log','Open-RegKey','Get-RegValSafe','ConvertTo-DWordInt32','ConvertTo-RegKind','Test-RegValuesEqual','Build-HardenedUserRights','Repair-PolFile','Get-FileSha256')
+          $script:LogLines = New-Object System.Collections.Generic.List[string]
+          $script:LogFile = $null
+          foreach ($f in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and ($fnNames -contains $n.Name) }, $true)) {
+              Invoke-Expression $f.Extent.Text
+          }
+
+          $v1 = Get-RegValSafe 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' 'ProductName'
+          $v2 = Get-RegValSafe 'Microsoft.PowerShell.Core\Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion' 'ProductName'
+          if (-not $v1 -or $v1 -ne $v2) { throw "Open-RegKey HKLM vs PSPath mismatch: '$v1' vs '$v2'" }
+
+          if (-not (Test-RegValuesEqual -OldVal -1 -OldKind ([Microsoft.Win32.RegistryValueKind]::DWord) -NewVal 0xFFFFFFFF -NewType 'DWord')) { throw 'DWord -1 vs 0xFFFFFFFF failed' }
+          if (Test-RegValuesEqual -OldVal '1' -OldKind ([Microsoft.Win32.RegistryValueKind]::String) -NewVal 1 -NewType 'DWord') { throw 'Kind mismatch check failed' }
+
+          $curR = @{
+              SeTcbPrivilege          = '*S-1-5-32-544'
+              SeLockMemoryPrivilege   = '*S-1-5-32-544,NT SERVICE\MSSQLSERVER,*S-1-1-0'
+              SeManageVolumePrivilege = '*S-1-5-32-544,IIS AppPool\DefaultAppPool,*S-1-5-11'
+              SeDenyNetworkLogonRight = '*S-1-5-7'
+          }
+          $newR = Build-HardenedUserRights -CurrentRights $curR
+          if ($newR['SeTcbPrivilege'] -ne '') { throw 'SeTcbPrivilege not cleared' }
+          if ($newR['SeLockMemoryPrivilege'] -ne '*S-1-5-32-544,NT SERVICE\MSSQLSERVER') { throw 'SQL SID not preserved' }
+          if ($newR['SeManageVolumePrivilege'] -ne '*S-1-5-32-544,IIS AppPool\DefaultAppPool') { throw 'IIS SID not preserved' }
+          if ($newR['SeDenyNetworkLogonRight'] -notlike '**S-1-5-32-546*') { throw 'Guests not added to deny right' }
+
+          $tmpPol = Join-Path $env:TEMP ("ws2022-ci-" + [guid]::NewGuid().ToString('N') + '.pol')
+          $tmpBad = Join-Path $env:TEMP ("ws2022-ci-bad-" + [guid]::NewGuid().ToString('N') + '.pol')
+          try {
+              $enc = [Text.Encoding]::Unicode
+              $ms = New-Object IO.MemoryStream
+              $ms.Write([byte[]]@(0x50,0x52,0x65,0x67,0x01,0x00,0x00,0x00), 0, 8)
+              function Add-PolEntry($s, $k, $v, [uint32]$tp, [byte[]]$d) {
+                  $lb = $enc.GetBytes('['); $rb = $enc.GetBytes(']'); $sc = $enc.GetBytes(';')
+                  $kb = $enc.GetBytes($k + "`0"); $vb = $enc.GetBytes($v + "`0")
+                  $s.Write($lb,0,$lb.Length); $s.Write($kb,0,$kb.Length); $s.Write($sc,0,$sc.Length)
+                  $s.Write($vb,0,$vb.Length); $s.Write($sc,0,$sc.Length)
+                  $tb = [BitConverter]::GetBytes($tp); $s.Write($tb,0,4); $s.Write($sc,0,$sc.Length)
+                  $sb = [BitConverter]::GetBytes([uint32]$d.Length); $s.Write($sb,0,4); $s.Write($sc,0,$sc.Length)
+                  $s.Write($d,0,$d.Length); $s.Write($rb,0,$rb.Length)
+              }
+              Add-PolEntry $ms 'Software\Policies\Test' 'BadVal' 4 ([BitConverter]::GetBytes([uint32]0))
+              Add-PolEntry $ms 'Software\Policies\Test' '**del.BadVal' 1 ($enc.GetBytes("`0"))
+              Add-PolEntry $ms 'Software\Policies\Test' '**delvals.' 1 ($enc.GetBytes("`0"))
+              Add-PolEntry $ms 'Software\Policies\Test' 'RemoveMe' 4 ([BitConverter]::GetBytes([uint32]1))
+              [IO.File]::WriteAllBytes($tmpPol, $ms.ToArray()); $ms.Dispose()
+              [IO.File]::WriteAllBytes($tmpBad, [byte[]]@(0x50,0x52,0x65,0x67,0x01,0x00,0x00,0x00,0x5B,0x00))
+
+              $dryRun = $false
+              $script:Desired   = @{ 'machine\software\policies\test\badval' = @(-1, 'DWord', 'HKLM:\Software\Policies\Test\BadVal') }
+              $script:Undesired = @{ 'machine\software\policies\test\removeme' = 'HKLM:\Software\Policies\Test\RemoveMe' }
+              if (@(Repair-PolFile -PolPath $tmpPol).Count -ne 4) { throw 'Repair-PolFile expected 4 fixes' }
+              if (@(Repair-PolFile -PolPath $tmpPol).Count -ne 0) { throw 'Repair-PolFile not idempotent' }
+              if (@(Repair-PolFile -PolPath $tmpBad).Count -ne 0) { throw 'Repair-PolFile failed truncated test' }
+          } finally {
+              Remove-Item -LiteralPath $tmpPol,$tmpBad -Force -ErrorAction SilentlyContinue
+          }
+          Write-Host 'ALL UNIT TESTS PASSED'
+
+      - name: Live read-only audit on Windows Server 2022 (no -Force needed)
+        shell: powershell
+        run: |
+          $out = & .\Windows-Server-2022.ps1 -AuditOnly -NoLog 2>&1
+          $ec = $LASTEXITCODE
+          $errs = @($out | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] })
+          $out | ForEach-Object { Write-Host $_ }
+          Write-Host "SERVER2022_AUDIT_EXIT=$ec PS_ERRS=$($errs.Count)"
+          if ($errs.Count -gt 0) { $errs | ForEach-Object { Write-Error $_ }; exit 1 }
+          if (-not ($out | Where-Object { $_ -match 'Server 2022 Audit Totals:' })) { Write-Error 'Missing audit totals line'; exit 1 }
+
+      - name: Live read-only dry-run preview on Windows Server 2022
+        shell: powershell
+        run: |
+          $out = & .\Windows-Server-2022.ps1 -SkipAudit -NoLog 2>&1
+          $ec = $LASTEXITCODE
+          $errs = @($out | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] })
+          Write-Host "SERVER2022_DRY_EXIT=$ec PS_ERRS=$($errs.Count)"
+          $out | Where-Object { $_ -match 'DRY RUN complete:|\[FAILED\]|Profile:|Server 2022' } | ForEach-Object { Write-Host $_ }
+          if ($ec -ne 0 -or $errs.Count -gt 0) { $errs | ForEach-Object { Write-Error $_ }; exit 1 }
