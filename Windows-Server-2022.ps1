@@ -5,7 +5,7 @@
   built-in Windows PowerShell 5.1 - no Git, Python, PS7, Sysinternals, or extra downloads required.
 
 .DESCRIPTION
-  Built exclusively for Windows Server 2022 (stops on Windows 10/11 workstations unless -Force).
+  Built exclusively for Windows Server 2022 (requires server product type and build 20348).
   Contains only Windows Server controls (AD DS, DNS, IIS, FTP, DHCP, OpenSSH, SMB, RDP, WinRM,
   Firewall, Defender, IE ESC, LSA/Kerberos/NTLM, SCHANNEL TLS 1.2/1.3, PrintNightmare, CIS Server
   2022 auditing, persistence detection, offline README parsing, and fail-closed ACL-locked rollback).
@@ -18,27 +18,7 @@
     -Rollback Latest   : Restore prior state (registry, services, secpol, auditpol, firewall, local GPO) from the latest backup.
 
 .EXAMPLE
-  # Run on a brand-new Windows Server 2022 machine (no other downloads required):
-  [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-  $p = "$env:TEMP\Windows-Server-2022.ps1"
-  Invoke-WebRequest 'https://raw.githubusercontent.com/jyu6058-eng/windows-server-2022-neon/main/Windows-Server-2022.ps1' -UseBasicParsing -OutFile $p
-  powershell.exe -NoProfile -ExecutionPolicy Bypass -File $p
-
-.EXAMPLE
-  # Read-only Server 2022 audit with an explicit local competition/deployment README
-  powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Windows-Server-2022.ps1 -AuditOnly -ReadmePath C:\Users\Administrator\Desktop\README.html
-
-.EXAMPLE
-  # Apply safe local Windows Server 2022 baseline (README critical services automatically protected)
-  powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Windows-Server-2022.ps1 -Apply
-
-.EXAMPLE
-  # Apply strict local + explicit domain-wide DC hardening (after staging)
-  powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Windows-Server-2022.ps1 -Apply -AllowDomainChanges -GpoScope DefaultPoliciesOnly -EnforceStrictAuth -EnforceTls12Plus
-
-.EXAMPLE
-  # Roll back the most recent run
-  powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Windows-Server-2022.ps1 -Rollback Latest
+  .\START-HERE.cmd audit
 #>
 [CmdletBinding(SupportsShouldProcess = $false)]
 param(
@@ -47,6 +27,7 @@ param(
 
     # Read-only Server 2022 security audit only (changes nothing)
     [switch]$AuditOnly,
+    [switch]$Preview,
 
     # Enforce Server 2022 hardening changes (omitted = safe read-only audit + dry-run preview)
     [switch]$Apply,
@@ -54,7 +35,7 @@ param(
     # Restore previous state from a backup folder path or 'Latest'
     [string]$Rollback,
 
-    # Allow running on a non-Server OS (Windows 10/11); normally blocked because this script is Server-2022-only
+    # Retained for CLI compatibility. The Server 2022 platform gate always applies.
     [switch]$Force,
 
     # Offline local README parsing (auto-discovers local README files unless -NoReadme is set)
@@ -113,9 +94,12 @@ $csInfo      = Get-CimInstance -ClassName Win32_ComputerSystem
 $productType = [int]$osInfo.ProductType   # 1 = Workstation, 2 = Domain Controller, 3 = Member/Standalone Server
 $buildNum    = [int]$osInfo.BuildNumber   # Windows Server 2022 = 20348
 
-if ($productType -eq 1 -and -not $Force) {
-    Write-Host "[ERROR] Windows-Server-2022.ps1 is for Windows Server only. Detected workstation: $($osInfo.Caption) (build $buildNum)." -ForegroundColor Red
-    Write-Host '        Pass -Force only if you intentionally want to run Server-only audit/checks on a workstation.' -ForegroundColor Yellow
+if ($productType -notin 2, 3 -or $buildNum -ne 20348 -or -not $csInfo) {
+    Write-Host '[ERROR] Requires Windows Server 2022 build 20348 and readable local CIM inventory.'
+    exit 1
+}
+if ((@($Apply, $Rollback, $AuditOnly, $ParseReadmeOnly, $Preview) | Where-Object { $_ }).Count -gt 1) {
+    Write-Host '[ERROR] Select exactly one operation.'
     exit 1
 }
 
@@ -280,12 +264,13 @@ function Open-RegKey {
 }
 
 function Get-RegValSafe {
-    param([string]$Path, [string]$Name)
+    param([string]$Path, [string]$Name, [switch]$PresenceOnly)
     $k = $null
     try {
         $k = Open-RegKey -Path $Path -Writable $false -Create $false
         if (-not $k) { return $null }
         if (@($k.GetValueNames()) -notcontains $Name) { return $null }
+        if ($PresenceOnly) { return $true }
         return $k.GetValue($Name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
     } catch { return $null }
     finally { if ($k) { $k.Dispose() } }
@@ -518,11 +503,11 @@ function Remove-HardenedReg {
     if (-not $key) { return }
     try {
         if (@($key.GetValueNames()) -notcontains $Name) { return }
-        $oldVal  = $key.GetValue($Name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        $oldVal = if (-not $Sensitive) { $key.GetValue($Name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) }
         $oldKind = $key.GetValueKind($Name)
     } finally { $key.Dispose() }
 
-    $shown = if ($Sensitive -and -not $RevealSecrets) { '<REDACTED>' } else { Format-RegDisplay $oldVal }
+    $shown = if ($Sensitive) { '<REDACTED>' } else { Format-RegDisplay $oldVal }
     if ($dryRun) { Write-Log "  [DRY-RUN] would remove $Path\$Name (was $shown)" 'Yellow'; return }
 
     if (-not $Sensitive) {
@@ -721,6 +706,25 @@ function Convert-HtmlToPlainText {
     return $t
 }
 
+# Check the drive and every ancestor before opening a discovery root or file.
+function Test-LocalReadmePath {
+    param([string]$Path)
+    try {
+        $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+        if ($full -notmatch '^[a-zA-Z]:\\') { return $false }
+        $root = [IO.Path]::GetPathRoot($full)
+        if ([IO.DriveInfo]::new($root).DriveType -notin 'Fixed', 'Removable', 'CDRom', 'Ram') { return $false }
+        $cursor = $root
+        foreach ($part in $full.Substring($root.Length).Split('\', [StringSplitOptions]::RemoveEmptyEntries)) {
+            $cursor = [IO.Path]::Combine($cursor, $part)
+            if ([IO.File]::Exists($cursor) -or [IO.Directory]::Exists($cursor)) {
+                if ([IO.File]::GetAttributes($cursor) -band [IO.FileAttributes]::ReparsePoint) { return $false }
+            }
+        }
+        return $true
+    } catch { return $false }
+}
+
 function Resolve-LocalUrlShortcut {
     param([string]$UrlFilePath)
     try {
@@ -736,7 +740,7 @@ function Resolve-LocalUrlShortcut {
             if ($u -match '^file:///(.+)$') {
                 $local = [Uri]::UnescapeDataString($Matches[1]).Replace('/', '\')
                 if ($local -match '^\\\\') { return [pscustomobject]@{ Kind = 'RemoteUnc'; Target = $local; Reason = 'UncRejected' } }
-                if ((Test-Path -LiteralPath $local) -and -not ((Get-Item -LiteralPath $local -Force -ErrorAction SilentlyContinue).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                if ((Test-LocalReadmePath $local) -and (Test-Path -LiteralPath $local) -and -not ((Get-Item -LiteralPath $local -Force -ErrorAction SilentlyContinue).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
                     return [pscustomobject]@{ Kind = 'LocalFile'; Target = $local; Reason = $null }
                 }
                 return [pscustomobject]@{ Kind = 'BrokenLocal'; Target = $local; Reason = 'TargetNotFound' }
@@ -745,7 +749,7 @@ function Resolve-LocalUrlShortcut {
                 return [pscustomobject]@{ Kind = 'RemoteUrl'; Target = $u; Reason = 'OfflineOnly' }
             }
             if ($u -match '^[A-Za-z]:\\') {
-                if ((Test-Path -LiteralPath $u) -and -not ((Get-Item -LiteralPath $u -Force -ErrorAction SilentlyContinue).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                if ((Test-LocalReadmePath $u) -and (Test-Path -LiteralPath $u) -and -not ((Get-Item -LiteralPath $u -Force -ErrorAction SilentlyContinue).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
                     return [pscustomobject]@{ Kind = 'LocalFile'; Target = $u; Reason = $null }
                 }
                 return [pscustomobject]@{ Kind = 'BrokenLocal'; Target = $u; Reason = 'TargetNotFound' }
@@ -1125,7 +1129,7 @@ function Find-ScenarioReadme {
     }
 
     if ($ExplicitPath) {
-        if ($ExplicitPath -match '^\\\\' -or $ExplicitPath -match '^https?://') {
+        if ($ExplicitPath -match '^\\\\' -or -not (Test-LocalReadmePath $ExplicitPath)) {
             return [pscustomobject]@{
                 schemaVersion = 1; status = 'README_ERROR'; source = $ExplicitPath; candidates = @(); you = $null; admins = @(); users = @()
                 criticalServices = @(); mappedServices = @(); protectedFeatures = @(); firewallKeywords = @(); unrecognizedServices = @()
@@ -1154,14 +1158,15 @@ function Find-ScenarioReadme {
                 'C:\aeacus',
                 'C:\CyberPatriot',
                 $PSScriptRoot
-            )) { if ($d -and (Test-Path -LiteralPath $d -PathType Container)) { $rList.Add($d) } }
+            )) { if ($d -and (Test-LocalReadmePath $d) -and (Test-Path -LiteralPath $d -PathType Container)) { $rList.Add($d) } }
             foreach ($uDir in @(Get-ChildItem 'C:\Users' -Directory -ErrorAction SilentlyContinue | Select-Object -First 40)) {
                 $ud = Join-Path $uDir.FullName 'Desktop'
-                if (Test-Path -LiteralPath $ud -PathType Container) { $rList.Add($ud) }
+                if ((Test-LocalReadmePath $ud) -and (Test-Path -LiteralPath $ud -PathType Container)) { $rList.Add($ud) }
             }
             @($rList | Select-Object -Unique)
         }
         foreach ($rt in $roots) {
+            if (-not (Test-LocalReadmePath $rt)) { continue }
             if ($candidateFiles.Count -ge $maxFiles) { break }
             $isScoringDir = ($rt -match '(?i)\\(aeacus|CyberPatriot)$')
             foreach ($f in @(Get-ChildItem -LiteralPath $rt -File -ErrorAction SilentlyContinue | Select-Object -First 64)) {
@@ -1524,7 +1529,7 @@ function Invoke-Server2022Audit {
 
     if ((Get-RegValSafe $LSA 'DisableRestrictedAdmin') -eq 0) { Add-AuditResult 'WARN' 'RDP/PtH' 'DisableRestrictedAdmin = 0 (permits Pass-the-Hash over RDP unless jump-host intended)' }
     if ((Get-RegValSafe $wl 'AutoAdminLogon') -eq '1')        { Add-AuditResult 'FAIL' 'Creds' 'Winlogon AutoAdminLogon is enabled' }
-    if ($null -ne (Get-RegValSafe $wl 'DefaultPassword'))     { Add-AuditResult 'FAIL' 'Creds' 'Winlogon stores a plaintext DefaultPassword in the registry' }
+    if ($null -ne (Get-RegValSafe $wl 'DefaultPassword' -PresenceOnly))     { Add-AuditResult 'FAIL' 'Creds' 'Winlogon stores a plaintext DefaultPassword in the registry' }
     foreach ($uh in Get-LoadedUserHives) {
         if ((Get-RegValSafe "$uh\SOFTWARE\Policies\Microsoft\Windows\Installer" 'AlwaysInstallElevated') -eq 1) {
             Add-AuditResult 'FAIL' 'Creds' "AlwaysInstallElevated = 1 in $uh"
@@ -1976,8 +1981,16 @@ if ($Rollback) {
 
 # ------------------------------------------------------------------ OFFLINE README LOAD & BANNER
 $script:ReadmeData = Find-ScenarioReadme -ExplicitPath $ReadmePath -DisableAutoDiscovery:$NoReadme
+if ($Apply -and $script:ReadmeData.status -ne 'README_OK') {
+    Write-Host "[ERROR] Apply requires a verified scenario README (README_OK). Current status: $($script:ReadmeData.status)."
+    exit 1
+}
 Register-ProtectedServicesFromReadme -ReadmeObj $script:ReadmeData -ExtraCritical $CriticalService
 
+if ($ReadmePath -and -not $ParseReadmeOnly -and $script:ReadmeData.status -in 'README_MISSING', 'README_ERROR') {
+    Write-Host "[ERROR] Selected README: $($script:ReadmeData.status). Copy a supported file to a local disk."
+    exit 1
+}
 if ($ParseReadmeOnly) {
     $contract = ConvertTo-ReadmeContractObject -ReadmeObj $script:ReadmeData
     if ($ReadmeJson) {
@@ -1995,7 +2008,7 @@ if ($ParseReadmeOnly) {
         Write-Host ("README_PASSWORDS_REDACTED: {0}" -f $contract.PasswordLinesRedacted)
         foreach ($n in @($contract.Notes)) { Write-Host ("  [NOTE] {0}" -f $n) -ForegroundColor Yellow }
     }
-    if ($contract.Status -eq 'README_ERROR') { exit 1 } else { exit 0 }
+    if ($contract.Status -in 'README_MISSING', 'README_ERROR') { exit 1 } else { exit 0 }
 }
 
 $modeLabel = if ($AuditOnly) { 'AUDIT ONLY (read-only)' } elseif ($dryRun) { 'AUDIT + DRY-RUN PREVIEW (pass -Apply to enforce)' } else { 'APPLY MODE' }
@@ -2017,7 +2030,7 @@ if ($isAdmin -and -not $NoLog) {
 if (-not $SkipAudit) { Invoke-Server2022Audit }
 if ($AuditOnly) {
     if ($script:LogFile) { Write-Log "Report saved (ACL-locked): $script:LogFile" 'Cyan' }
-    if ($script:AuditStats.Fail -gt 0) { exit 1 } else { exit 0 }
+    if ($script:AuditStats.Fail -gt 0) { exit 10 } else { exit 0 }
 }
 
 # ------------------------------------------------------------------ BACKUP (APPLY MODE - FAIL CLOSED)
