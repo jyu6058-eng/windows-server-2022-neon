@@ -1,59 +1,18 @@
-# Windows Server 2022 Defense (`Windows-Server-2022.ps1` v1.1.1)
+# Windows Server 2022 Defense
 
-Single-file, zero-dependency **Windows Server 2022-only** security audit, offline competition/deployment README parser, real-environment hardening, and fail-closed rollback script.
+Open [Windows-Server-2022-VM.zip](download/Windows-Server-2022-VM.zip?raw=true) and download the ZIP. Extract all three files to a local folder inside the guest, such as C:\ServerAudit. Double-click **START-HERE.cmd** for native diagnostics followed by a read-only PowerShell audit. It pauses when finished. VMware Tools, internet access and administrator rights are optional for inspection. On Server Core use Command Prompt.
 
-- **Zero setup / no other downloads required:** runs directly on built-in Windows PowerShell 5.1 on a brand-new Windows Server 2022 host (Desktop Experience or Server Core; Domain Controller, Member Server, or Standalone Server).
-- **100% offline at runtime:** zero network requests, zero `irm | iex`, zero remote fetches, and automatic rejection of UNC (`\\...`) and remote `http(s)://` `.url` shortcuts.
-- **Server-only scope:** blocks accidental execution on Windows 10/11 workstations (`ProductType -eq 1`) unless `-Force` is explicitly passed, and omits all consumer/workstation items.
-- **Safe by default:** default execution runs a **read-only audit + dry-run preview (0 changes)**; Active Directory / domain-wide mutations are **OFF by default** unless `-AllowDomainChanges` is explicitly passed; `-Apply` aborts before touching any setting if pre-change backup verification fails.
+~~~cmd
+cd /d C:\ServerAudit
+.\START-HERE.cmd native
+.\START-HERE.cmd audit
+.\START-HERE.cmd parse "C:\Scenario Files\Instructions.html"
+.\START-HERE.cmd preview "C:\Scenario Files\Instructions.html"
+~~~
 
----
+From PowerShell use `Set-Location -LiteralPath C:\ServerAudit` followed by the same launcher commands. See [the VM guide](VM-GUIDE.txt) for exit codes, explicit administration and recovery.
 
-## Run on a Brand-New Windows Server 2022 Computer
-
-Open **Windows PowerShell** (regular for read-only audit/README parsing/dry-run, or **Run as Administrator** for full audit / `-Apply` / `-Rollback`) and run:
-
-### 1. Download once (built-in PowerShell + TLS 1.2) and run Audit + Dry-Run Preview (0 changes)
-
-```powershell
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-Invoke-WebRequest -UseBasicParsing -Uri 'https://raw.githubusercontent.com/jyu6058-eng/windows-server-2022-neon/main/Windows-Server-2022.ps1' -OutFile "$env:TEMP\Windows-Server-2022.ps1"
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\Windows-Server-2022.ps1"
-```
-
-### 2. Optional: verify SHA-256 before running
-
-```powershell
-(Get-FileHash "$env:TEMP\Windows-Server-2022.ps1" -Algorithm SHA256).Hash
-```
-
-Expected SHA-256 (`v1.1.1`):
-
-```text
-0348AF6150C158DC701B53FBAEE9D9CA90CD32FCE7728505A9D15BFD0934E86E
-```
-
-### 3. Common Modes (after downloading to `$env:TEMP\Windows-Server-2022.ps1`)
-
-```powershell
-# Parse a local competition/deployment README only (human summary or machine-readable JSON)
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\Windows-Server-2022.ps1" -ParseReadmeOnly -ReadmePath C:\Users\Administrator\Desktop\README.html
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\Windows-Server-2022.ps1" -ParseReadmeOnly -ReadmePath C:\Users\Administrator\Desktop\README.html -ReadmeJson
-
-# Read-only Server 2022 audit (auto-discovers local README unless -NoReadme is passed; 0 changes)
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\Windows-Server-2022.ps1" -AuditOnly
-
-# Apply safe local Windows Server 2022 baseline (README critical services are automatically protected)
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\Windows-Server-2022.ps1" -Apply
-
-# Apply local + explicit domain-wide DC hardening (only after staging and verifying backups)
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\Windows-Server-2022.ps1" -Apply -AllowDomainChanges -GpoScope DefaultPoliciesOnly -EnforceStrictAuth -EnforceTls12Plus
-
-# Roll back the most recent -Apply run (restores registry, services, secpol, auditpol, firewall, and local GPO)
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\Windows-Server-2022.ps1" -Rollback Latest
-```
-
----
+The original launcher adapts the idea of a staged local run with operator feedback from the [Troy-hosted script instructions](https://github.com/Dudcom/Windows-Script-and-Resources-TroyHS/blob/4f2849824d473d23de2d2c8f5872403a47799e54/Troy-High-School-windows-harden-script--main/random%20scripts%20plz%20read%20through/Windows-10-Hardening-script.cmd#L21-L42) and the idea of a [native service inspection](https://github.com/Dudcom/Windows-Script-and-Resources-TroyHS/blob/4f2849824d473d23de2d2c8f5872403a47799e54/Troy-High-School-windows-harden-script--main/random%20scripts%20plz%20read%20through/Windows-10-Hardening-script.cmd#L962-L963). Here each native stage is a read-only Server 2022 query. The launcher then checks the companion against its pinned SHA-256 before starting Windows PowerShell.
 
 ## Offline README Discovery & Parsing
 
@@ -82,7 +41,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\Windows-Serve
 | `-EnforceStrictAuth` / `-EnforceTls12Plus` / `-EnableSmbEncryption` | Opt-in strict NTLMv2/SMB/LDAP signing, SCHANNEL TLS 1.2/1.3, and SMB3 encryption (add `-AllowUnencryptedSmbFallback` if legacy SMB2 clients exist) |
 | `-GpoScope LocalOnly\|DefaultPoliciesOnly\|None` | Control local `Registry.pol` reconciliation and PDC Default Domain Policy updates (PDC edits also require `-AllowDomainChanges`) |
 | `-NetworkProtection AuditMode\|Enabled\|Skip` | Control Defender Network Protection mode (default `AuditMode`) |
-| `-KeepServices` / `-SkipFeatures` / `-SkipUserFlags` / `-SkipAudit` / `-Force` / `-NoLog` | Fine-grained operational overrides |
+| `-KeepServices` / `-SkipFeatures` / `-SkipUserFlags` / `-SkipAudit` / `-NoLog` | Fine-grained operational overrides |
 
 ---
 

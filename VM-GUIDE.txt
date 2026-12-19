@@ -1,0 +1,45 @@
+Windows Server 2022 VM inspection
+
+Extract the whole Windows-Server-2022-VM.zip to a local directory in the
+guest, for example C:\ServerAudit. Copy the archive off VMware shared folders
+and mapped drives first. Double-click START-HERE.cmd and press a key when
+finished. On Server Core, open cmd.exe. No installation or elevation is
+needed for the launcher. Read results on screen; some checks need privileges.
+
+From Command Prompt:
+  cd /d C:\ServerAudit
+  .\START-HERE.cmd native
+  .\START-HERE.cmd audit
+  .\START-HERE.cmd parse "C:\Scenario Files\Instructions.html"
+  .\START-HERE.cmd preview "C:\Scenario Files\Instructions.html"
+From Windows PowerShell:
+  Set-Location -LiteralPath 'C:\ServerAudit'
+  .\START-HERE.cmd audit
+  $LASTEXITCODE
+
+No arguments runs the audit and pauses. Named modes run without a pause.
+Native displays OS installation type, Event Log service and firewall state.
+Parse, audit and preview use the verified companion with existing execution
+policy. Omit the scenario file for bounded offline discovery. Save any web
+README as a local file before use. A restricted or missing companion leaves
+the native diagnostics available. Keep output private. For paths containing
+exclamation marks use cmd /v:off or a normal PowerShell prompt.
+
+Exit 0 = completed. 10 = audit completed with FAIL findings. 2 = usage,
+location or platform error. 3 = companion unavailable, rejected or failed.
+4 = native query unavailable. A partial native result is also shown on
+screen when the companion returns findings. Review warnings and README
+status even on exit 0. Preview prints the proposed operations.
+
+Explicit administration through Windows PowerShell 5.1
+Review the scenario accounts, required services, role-specific guidance and
+dry-run output first. Take a known-good VM snapshot and verify recovery.
+From an elevated prompt in the extracted folder, after a README_OK result:
+  .\Windows-Server-2022.ps1 -Apply -ReadmePath 'C:\Scenario Files\Instructions.html'
+To recover from the most recent verified pre-change backup:
+  .\Windows-Server-2022.ps1 -Rollback Latest
+Specify the exact backup folder instead of Latest when more than one exists.
+Review restore results and exit status. Keep the VM snapshot available for
+changes outside the backup's coverage. Domain policy and AD hardening
+require a separate explicit -AllowDomainChanges decision on a DC.
+The launcher exposes only read-only modes.

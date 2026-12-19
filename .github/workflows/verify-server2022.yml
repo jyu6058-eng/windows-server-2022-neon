@@ -68,7 +68,7 @@ jobs:
           $p = Join-Path $PWD 'Windows-Server-2022.ps1'
           $t = $null; $e = $null
           $ast = [System.Management.Automation.Language.Parser]::ParseFile($p, [ref]$t, [ref]$e)
-          $fnNames = @('Write-Log','Format-RegDisplay','Read-PolEntries','Write-PolEntries','Open-RegKey','Get-RegValSafe','ConvertTo-DWordInt32','ConvertTo-RegKind','Test-RegValuesEqual','Save-JsonManifest','Set-HardenedReg','Remove-HardenedReg','Invoke-RegManifestRestore','Build-HardenedUserRights','Repair-PolFile','Get-FileSha256','Convert-HtmlToPlainText','Resolve-LocalUrlShortcut','ConvertTo-StringArray','Map-CriticalServiceName','Resolve-ReadmePrimaryStatus','ConvertTo-ReadmeContractObject','Import-ScenarioReadme','Find-ScenarioReadme','Test-PossibleRename')
+          $fnNames = @('Write-Log','Format-RegDisplay','Read-PolEntries','Write-PolEntries','Open-RegKey','Get-RegValSafe','ConvertTo-DWordInt32','ConvertTo-RegKind','Test-RegValuesEqual','Save-JsonManifest','Set-HardenedReg','Remove-HardenedReg','Invoke-RegManifestRestore','Build-HardenedUserRights','Repair-PolFile','Get-FileSha256','Convert-HtmlToPlainText','Test-LocalReadmePath','Resolve-LocalUrlShortcut','ConvertTo-StringArray','Map-CriticalServiceName','Resolve-ReadmePrimaryStatus','ConvertTo-ReadmeContractObject','Import-ScenarioReadme','Find-ScenarioReadme','Test-PossibleRename')
           $script:LogLines = New-Object System.Collections.Generic.List[string]
           $script:LogFile = $null
           $script:RegHistory = New-Object System.Collections.Generic.List[object]
@@ -154,21 +154,21 @@ jobs:
               $fixUrlWeb = Join-Path $td 'README-web.url'
               "[InternetShortcut]`r`nURL=https://scoreboard.example.invalid/readme.html" | Set-Content -LiteralPath $fixUrlWeb -Encoding ASCII
 
-              $jsonA = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $p -ParseReadmeOnly -ReadmePath $fixA -ReadmeJson) -join "`n"
+              $jsonA = (& powershell.exe -NoProfile -File $p -ParseReadmeOnly -ReadmePath $fixA -ReadmeJson) -join "`n"
               if ($jsonA -match 'SuperSecretPassword123') { throw 'Password leaked in JSON output' }
               $objA = $jsonA | ConvertFrom-Json
               if ($objA.Status -ne 'README_PARTIAL' -or $objA.You -ne 'ava' -or ($objA.AuthorizedAdmins -join ',') -ne 'ava,bob' -or ($objA.AuthorizedUsers -join ',') -ne 'carol,stanley.stevenson' -or $objA.PasswordLinesRedacted -lt 1) {
                   throw "FixtureA failed: $jsonA"
               }
-              $objB = ((& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $p -ParseReadmeOnly -ReadmePath $fixB -ReadmeJson) -join "`n") | ConvertFrom-Json
+              $objB = ((& powershell.exe -NoProfile -File $p -ParseReadmeOnly -ReadmePath $fixB -ReadmeJson) -join "`n") | ConvertFrom-Json
               if ($objB.Status -ne 'README_OK' -or $objB.ServiceNames -notcontains 'sshd' -or $objB.FirewallKeywords -notcontains 'ssh') { throw 'FixtureB failed' }
-              $objC = ((& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $p -ParseReadmeOnly -ReadmePath $fixUrlLocal -ReadmeJson) -join "`n") | ConvertFrom-Json
+              $objC = ((& powershell.exe -NoProfile -File $p -ParseReadmeOnly -ReadmePath $fixUrlLocal -ReadmeJson) -join "`n") | ConvertFrom-Json
               if ($objC.Status -ne 'README_OK') { throw 'FixtureC local .url failed' }
-              $objD = ((& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $p -ParseReadmeOnly -ReadmePath $fixUrlWeb -ReadmeJson) -join "`n") | ConvertFrom-Json
+              $objD = ((& powershell.exe -NoProfile -File $p -ParseReadmeOnly -ReadmePath $fixUrlWeb -ReadmeJson) -join "`n") | ConvertFrom-Json
               if ($objD.Status -ne 'README_ERROR' -or $objD.StatusFlags -notcontains 'README_REMOTE_URL') { throw 'FixtureD web .url failed' }
-              $objE = ((& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $p -ParseReadmeOnly -ReadmePath '\\evil.invalid\share\README.txt' -ReadmeJson) -join "`n") | ConvertFrom-Json
+              $objE = ((& powershell.exe -NoProfile -File $p -ParseReadmeOnly -ReadmePath '\\evil.invalid\share\README.txt' -ReadmeJson) -join "`n") | ConvertFrom-Json
               if ($objE.Status -ne 'README_ERROR') { throw 'FixtureE UNC rejection failed' }
-              $objSkip = ((& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $p -ParseReadmeOnly -NoReadme -ReadmeJson) -join "`n") | ConvertFrom-Json
+              $objSkip = ((& powershell.exe -NoProfile -File $p -ParseReadmeOnly -NoReadme -ReadmeJson) -join "`n") | ConvertFrom-Json
               if ($objSkip.Status -ne 'README_SKIPPED') { throw 'Fixture -NoReadme failed' }
               if (-not (Test-PossibleRename 'mr.stevenson' 'stanley.stevenson')) { throw 'Test-PossibleRename failed' }
 
@@ -182,7 +182,7 @@ jobs:
               function Invoke-ParseJsonTest([string]$FilePath) {
                   $psi = New-Object System.Diagnostics.ProcessStartInfo
                   $psi.FileName = 'powershell.exe'
-                  $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$p`" -ParseReadmeOnly -ReadmePath `"$FilePath`" -ReadmeJson"
+                  $psi.Arguments = "-NoProfile -File `"$p`" -ParseReadmeOnly -ReadmePath `"$FilePath`" -ReadmeJson"
                   $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
                   $psi.StandardOutputEncoding = [Text.Encoding]::UTF8; $psi.StandardErrorEncoding = [Text.Encoding]::UTF8
                   $psi.UseShellExecute = $false
@@ -285,10 +285,10 @@ jobs:
           $ec = $LASTEXITCODE
           $errs = @($out | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] })
           $lines = @($out | ForEach-Object { "$_" })
-          $lines | ForEach-Object { Write-Host $_ }
+          # Keep host-specific audit details out of public logs.
           Write-Host "SERVER2022_AUDIT_EXIT=$ec PS_ERRS=$($errs.Count)"
           if ($errs.Count -gt 0) { $errs | ForEach-Object { Write-Error $_ }; exit 1 }
-          if ($ec -notin 0, 1) { Write-Error "Unexpected audit exit code $ec"; exit 1 }
+          if ($ec -notin 0, 10) { Write-Error "Unexpected audit exit code $ec"; exit 1 }
           if (-not ($lines | Where-Object { $_ -match 'Server 2022 Audit Totals:' })) { Write-Error 'Missing audit totals line'; exit 1 }
           $global:LASTEXITCODE = 0
           exit 0
@@ -308,3 +308,7 @@ jobs:
           if (-not ($lines | Where-Object { $_ -match '\[PROTECTED\] Kept service Remote Registry' })) { Write-Error 'CriticalService protection failed in dry-run'; exit 1 }
           $global:LASTEXITCODE = 0
           exit 0
+
+      - name: Simulate offline VM from the downloadable ZIP through cmd.exe
+        shell: powershell
+        run: .\.github\test-vm-launcher.ps1
