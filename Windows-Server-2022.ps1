@@ -97,7 +97,7 @@ param(
 
 $ErrorActionPreference = 'Continue'
 $ProgressPreference    = 'SilentlyContinue'
-$ScriptVersion         = '1.1.0'
+$ScriptVersion         = '1.1.1'
 
 # ------------------------------------------------------------------ 0. PREFLIGHT & WINDOWS SERVER 2022 GATE
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
@@ -755,40 +755,57 @@ function Resolve-LocalUrlShortcut {
     return [pscustomobject]@{ Kind = 'Invalid'; Target = $null; Reason = 'NoUrlField' }
 }
 
+function ConvertTo-StringArray {
+    param($Value)
+    $arr = New-Object System.Collections.ArrayList
+    if ($null -ne $Value) {
+        if ($Value -is [string]) {
+            [void]$arr.Add($Value)
+        } else {
+            foreach ($x in $Value) {
+                if ($null -ne $x) { [void]$arr.Add([string]$x) }
+            }
+        }
+    }
+    return ,([string[]]$arr.ToArray([string]))
+}
+
 function Map-CriticalServiceName {
     param([string]$Label)
     $clean = ([string]$Label).Trim()
-    if (-not $clean) { return [pscustomobject]@{ Matched = $false; Services = @(); Features = @(); FirewallKeywords = @() } }
+    if (-not $clean) { return [pscustomobject]@{ Matched = $false; Services = [string[]]@(); Features = [string[]]@(); FirewallKeywords = [string[]]@(); CanonicalNames = [string[]]@() } }
     $svcs  = New-Object System.Collections.Generic.List[string]
     $feats = New-Object System.Collections.Generic.List[string]
     $fws   = New-Object System.Collections.Generic.List[string]
+    $canon = New-Object System.Collections.Generic.List[string]
     $matched = $false
 
     $map = @(
-        @{ Rx = '(?i)\b(iis|world\s+wide\s+web|w3svc|web\s+server|http|https|apache|nginx)\b'; Services = @('W3SVC', 'WAS'); Features = @('Web-Server'); Fw = @('http', 'https', 'iis') }
-        @{ Rx = '(?i)\b(ftp|ftps|ftpsvc|filezilla)\b'; Services = @('FTPSVC'); Features = @('Web-Ftp-Server'); Fw = @('ftp') }
-        @{ Rx = '(?i)\b(active\s+directory|ad\s*ds|domain\s+controller|ntds|kerberos|ldap)\b'; Services = @('NTDS', 'ADWS', 'Kdc', 'Netlogon', 'DFSR', 'DNS'); Features = @('AD-Domain-Services'); Fw = @('ad', 'ldap', 'kerberos', 'dns') }
-        @{ Rx = '(?i)\b(ad\s*cs|certificate\s+services|certsvc)\b'; Services = @('CertSvc'); Features = @('AD-Certificate'); Fw = @('adcs') }
-        @{ Rx = '(?i)\b(dns|domain\s+name\s+system)\b'; Services = @('DNS'); Features = @('DNS'); Fw = @('dns') }
-        @{ Rx = '(?i)\b(dhcp|dhcpserver)\b'; Services = @('DHCPServer'); Features = @('DHCP'); Fw = @('dhcp') }
-        @{ Rx = '(?i)\b(rdp|remote\s+desktop|terminal\s+services|termservice)\b'; Services = @('TermService', 'SessionEnv', 'UmRdpService'); Features = @(); Fw = @('rdp') }
-        @{ Rx = '(?i)\b(openssh|ssh|sshd|sftp)\b'; Services = @('sshd'); Features = @(); Fw = @('ssh') }
-        @{ Rx = '(?i)\b(smb|file\s+sharing|file\s+server|lanmanserver|samba|cifs)\b'; Services = @('LanmanServer', 'LanmanWorkstation'); Features = @(); Fw = @('smb') }
-        @{ Rx = '(?i)\b(winrm|powershell\s+remoting|ws-man)\b'; Services = @('WinRM'); Features = @(); Fw = @('winrm') }
-        @{ Rx = '(?i)\b(print\s+spooler|print\s+server|printing|spooler)\b'; Services = @('Spooler'); Features = @(); Fw = @('print') }
-        @{ Rx = '(?i)\b(sql\s+server|mssql|mssqlserver|mysql|mariadb|postgres)\b'; Services = @('MSSQLSERVER', 'SQLSERVERAGENT'); Features = @(); Fw = @('sql') }
-        @{ Rx = '(?i)\b(snmp)\b'; Services = @('SNMP'); Features = @('SNMP-Service'); Fw = @('snmp') }
-        @{ Rx = '(?i)\b(webdav|webclient)\b'; Services = @('WebClient', 'W3SVC'); Features = @('Web-DAV-Publishing'); Fw = @('http', 'https') }
-        @{ Rx = '(?i)\b(telnet)\b'; Services = @('TlntSvr'); Features = @('Telnet-Client'); Fw = @('telnet') }
-        @{ Rx = '(?i)\b(tftp)\b'; Services = @(); Features = @('TFTP-Client'); Fw = @('tftp') }
-        @{ Rx = '(?i)\b(simple\s+tcp/ip|simptcp)\b'; Services = @('simptcp'); Features = @('Simple-TCPIP'); Fw = @() }
-        @{ Rx = '(?i)\b(smtp|mail\s+server|smtpsvc)\b'; Services = @('SMTPSVC'); Features = @('SMTP-Server'); Fw = @('smtp') }
-        @{ Rx = '(?i)\b(remote\s+registry|remoteregistry)\b'; Services = @('RemoteRegistry'); Features = @(); Fw = @() }
-        @{ Rx = '(?i)\b(windows\s+update|wuauserv)\b'; Services = @('wuauserv', 'UsoSvc', 'BITS'); Features = @(); Fw = @() }
+        @{ Canonical = 'IIS';              Rx = '(?i)\b(iis|world\s+wide\s+web|w3svc|web\s+server|http|https|apache|nginx)\b'; Services = @('W3SVC', 'WAS'); Features = @('Web-Server'); Fw = @('http', 'https', 'iis') }
+        @{ Canonical = 'FTP';              Rx = '(?i)\b(ftp|ftps|ftpsvc|filezilla)\b'; Services = @('FTPSVC'); Features = @('Web-Ftp-Server'); Fw = @('ftp') }
+        @{ Canonical = 'Active Directory'; Rx = '(?i)\b(active\s+directory|ad\s*ds|domain\s+controller|ntds|kerberos|ldap)\b'; Services = @('NTDS', 'ADWS', 'Kdc', 'Netlogon', 'DFSR', 'DNS'); Features = @('AD-Domain-Services'); Fw = @('ad', 'ldap', 'kerberos', 'dns') }
+        @{ Canonical = 'AD CS';            Rx = '(?i)\b(ad\s*cs|certificate\s+services|certsvc)\b'; Services = @('CertSvc'); Features = @('AD-Certificate'); Fw = @('adcs') }
+        @{ Canonical = 'DNS';              Rx = '(?i)\b(dns|domain\s+name\s+system)\b'; Services = @('DNS'); Features = @('DNS'); Fw = @('dns') }
+        @{ Canonical = 'DHCP';             Rx = '(?i)\b(dhcp|dhcpserver)\b'; Services = @('DHCPServer'); Features = @('DHCP'); Fw = @('dhcp') }
+        @{ Canonical = 'RDP';              Rx = '(?i)\b(rdp|remote\s+desktop|terminal\s+services|termservice)\b'; Services = @('TermService', 'SessionEnv', 'UmRdpService'); Features = @(); Fw = @('rdp') }
+        @{ Canonical = 'OpenSSH';          Rx = '(?i)\b(openssh|ssh|sshd|sftp)\b'; Services = @('sshd'); Features = @(); Fw = @('ssh') }
+        @{ Canonical = 'SMB';              Rx = '(?i)\b(smb|file\s+sharing|file\s+server|lanmanserver|samba|cifs)\b'; Services = @('LanmanServer', 'LanmanWorkstation'); Features = @(); Fw = @('smb') }
+        @{ Canonical = 'WinRM';            Rx = '(?i)\b(winrm|powershell\s+remoting|ws-man)\b'; Services = @('WinRM'); Features = @(); Fw = @('winrm') }
+        @{ Canonical = 'Print Spooler';    Rx = '(?i)\b(print\s+spooler|print\s+server|printing|spooler)\b'; Services = @('Spooler'); Features = @(); Fw = @('print') }
+        @{ Canonical = 'SQL Server';       Rx = '(?i)\b(sql\s+server|mssql|mssqlserver|mysql|mariadb|postgres)\b'; Services = @('MSSQLSERVER', 'SQLSERVERAGENT'); Features = @(); Fw = @('sql') }
+        @{ Canonical = 'SNMP';             Rx = '(?i)\b(snmp)\b'; Services = @('SNMP'); Features = @('SNMP-Service'); Fw = @('snmp') }
+        @{ Canonical = 'WebDAV';           Rx = '(?i)\b(webdav|webclient)\b'; Services = @('WebClient', 'W3SVC'); Features = @('Web-DAV-Publishing'); Fw = @('http', 'https') }
+        @{ Canonical = 'Telnet';           Rx = '(?i)\b(telnet)\b'; Services = @('TlntSvr'); Features = @('Telnet-Client'); Fw = @('telnet') }
+        @{ Canonical = 'TFTP';             Rx = '(?i)\b(tftp)\b'; Services = @(); Features = @('TFTP-Client'); Fw = @('tftp') }
+        @{ Canonical = 'Simple TCP/IP';    Rx = '(?i)\b(simple\s+tcp/ip|simptcp)\b'; Services = @('simptcp'); Features = @('Simple-TCPIP'); Fw = @() }
+        @{ Canonical = 'SMTP';             Rx = '(?i)\b(smtp|mail\s+server|smtpsvc)\b'; Services = @('SMTPSVC'); Features = @('SMTP-Server'); Fw = @('smtp') }
+        @{ Canonical = 'Remote Registry';  Rx = '(?i)\b(remote\s+registry|remoteregistry)\b'; Services = @('RemoteRegistry'); Features = @(); Fw = @() }
+        @{ Canonical = 'Windows Update';   Rx = '(?i)\b(windows\s+update|wuauserv)\b'; Services = @('wuauserv', 'UsoSvc', 'BITS'); Features = @(); Fw = @() }
     )
     foreach ($entry in $map) {
         if ($clean -match $entry.Rx) {
             $matched = $true
+            if (-not $canon.Contains($entry.Canonical)) { $canon.Add($entry.Canonical) }
             foreach ($s in $entry.Services) { if (-not $svcs.Contains($s)) { $svcs.Add($s) } }
             foreach ($f in $entry.Features) { if (-not $feats.Contains($f)) { $feats.Add($f) } }
             foreach ($k in $entry.Fw)       { if (-not $fws.Contains($k))   { $fws.Add($k) } }
@@ -796,9 +813,10 @@ function Map-CriticalServiceName {
     }
     return [pscustomobject]@{
         Matched          = $matched
-        Services         = @($svcs)
-        Features         = @($feats)
-        FirewallKeywords = @($fws)
+        Services         = [string[]]$svcs.ToArray()
+        Features         = [string[]]$feats.ToArray()
+        FirewallKeywords = [string[]]$fws.ToArray()
+        CanonicalNames   = [string[]]$canon.ToArray()
     }
 }
 
@@ -817,23 +835,23 @@ function Resolve-ReadmePrimaryStatus {
 function ConvertTo-ReadmeContractObject {
     param($ReadmeObj)
     if (-not $ReadmeObj) { return $null }
-    $st = if ($ReadmeObj.PSObject.Properties['status'] -and $ReadmeObj.status) { $ReadmeObj.status } else { Resolve-ReadmePrimaryStatus -Flags $ReadmeObj.statusFlags }
-    $cands = if ($ReadmeObj.PSObject.Properties['candidates'] -and $null -ne $ReadmeObj.candidates) { @($ReadmeObj.candidates) } elseif ($ReadmeObj.source) { @($ReadmeObj.source) } else { @() }
+    $st = if ($ReadmeObj.PSObject.Properties['status'] -and $ReadmeObj.status) { $ReadmeObj.status } else { Resolve-ReadmePrimaryStatus -Flags (ConvertTo-StringArray $ReadmeObj.statusFlags) }
+    $candsRaw = if ($ReadmeObj.PSObject.Properties['candidates'] -and $null -ne $ReadmeObj.candidates) { $ReadmeObj.candidates } elseif ($ReadmeObj.source) { @($ReadmeObj.source) } else { @() }
     return [ordered]@{
         Status                = $st
         Path                  = $ReadmeObj.source
-        Candidates            = $cands
-        AuthorizedAdmins      = @($ReadmeObj.admins)
-        AuthorizedUsers       = @($ReadmeObj.users)
-        CriticalServices      = @($ReadmeObj.criticalServices)
-        ServiceNames          = @($ReadmeObj.mappedServices)
-        ProtectedFeatures     = @($ReadmeObj.protectedFeatures)
-        UnrecognizedServices  = @($ReadmeObj.unrecognizedServices)
-        FirewallKeywords      = @($ReadmeObj.firewallKeywords)
+        Candidates            = (ConvertTo-StringArray $candsRaw)
+        AuthorizedAdmins      = (ConvertTo-StringArray $ReadmeObj.admins)
+        AuthorizedUsers       = (ConvertTo-StringArray $ReadmeObj.users)
+        CriticalServices      = (ConvertTo-StringArray $ReadmeObj.criticalServices)
+        ServiceNames          = (ConvertTo-StringArray $ReadmeObj.mappedServices)
+        ProtectedFeatures     = (ConvertTo-StringArray $ReadmeObj.protectedFeatures)
+        UnrecognizedServices  = (ConvertTo-StringArray $ReadmeObj.unrecognizedServices)
+        FirewallKeywords      = (ConvertTo-StringArray $ReadmeObj.firewallKeywords)
         PasswordLinesRedacted = [int]$ReadmeObj.passwordLinesRedacted
-        Notes                 = @($ReadmeObj.warnings)
+        Notes                 = (ConvertTo-StringArray $ReadmeObj.warnings)
         You                   = $ReadmeObj.you
-        StatusFlags           = @($ReadmeObj.statusFlags)
+        StatusFlags           = (ConvertTo-StringArray $ReadmeObj.statusFlags)
         SchemaVersion         = 1
     }
 }
@@ -880,27 +898,76 @@ function Import-ScenarioReadme {
         $list.Add($val)
     }
 
+    # Regex patterns (pure 7-bit ASCII source; \p{L}\p{N} supports Unicode names natively in .NET)
+    $barePwdRx     = '(?i)^(password|pass|pwd|passphrase)\s*[:=]\s*$'
+    $leadPwdRx     = '(?i)^(password|pass|pwd|passphrase)\s*[:=]'
+    $inlinePwdRx   = '(?i)(?:^|[\s\-\|:;,])(password|pass|pwd|passphrase)\s*[:=]'
+    $stripPwdRx    = '(?i)[\s\-\|:;,]*\b(password|pass|pwd|passphrase)\s*[:=].*$'
+    $adminHdrRx    = '(?i)^(?:\[\s*(?:authorized\s+)?(?:domain\s+|local\s+)?admin(?:istrator)?s?\s*\]|(?:authorized\s+)?(?:domain\s+|local\s+)?admin(?:istrator)?s?\s*:?)$'
+    $userHdrRx     = '(?i)^(?:\[\s*(?:authorized\s+)?(?:standard\s+|regular\s+|domain\s+|local\s+)?users?\s*\]|(?:authorized\s+)?(?:standard\s+|regular\s+|domain\s+|local\s+)?users?\s*:?)$'
+    $svcHdrRx      = '(?i)^(?:\[\s*(?:(?:critical|required|essential|scored)\s+)?services?\s*\]|(?:critical|required|essential|scored)\s+services?\s*:?)$'
+    $otherHdrRx    = '(?i)^(?:\[\s*(?:forensic|scenario|competition|scoring|guidelines|prohibited|software|notes?|readme|overview|instructions?|background|rules?|security\s+policy|tasks?)\b[^\]]*\]|(?:forensic|scenario|competition|scoring|guidelines|prohibited|software|notes?|readme|overview|instructions?|background|rules?|security\s+policy|tasks?)\b.*:?)$'
+    $negatedSvcRx  = '(?i)\b(not\s+required|not\s+needed|no\s+longer\s+(?:needed|required)|must\s+not\s+(?:run|be\s+running|be\s+enabled)|do\s+not\s+(?:run|enable|need|keep)|should\s+be\s+(?:disabled|stopped|removed)|unnecessary|prohibited|disabled\s+by\s+policy)\b'
+    $proseReqRx    = '(?i)\b(must\s+(?:keep|remain|stay|run|have|be\s+running|not\s+(?:stop|disable|remove))|required\s+to\s+(?:run|stay|remain|keep)|critical\s+service|needs?\s+to\s+(?:stay|remain|be)\s+(?:running|enabled|up|online))\b'
+    $validUserRx   = '^(?:[\p{L}\p{N}][\p{L}\p{N}._-]{0,63}\\[\p{L}\p{N}][\p{L}\p{N}._-]{0,63}|[\p{L}\p{N}][\p{L}\p{N}._-]{0,63}(?:@[\p{L}\p{N}._-]{1,128})?)$'
+
     $section = ''
+    $skipNextPasswordLine = $false
     foreach ($rawLine in ($text -split "`n")) {
         $line = $rawLine.Trim()
         if (-not $line) { continue }
-        # Strip leading markdown heading markers / list bullets
         $hdrLine = ($line -replace '^[#>\-\*\u2022]+\s*', '').Trim()
         if (-not $hdrLine) { continue }
 
-        # Password lines are ALWAYS dropped before any processing or logging
-        if ($hdrLine -match '(?i)^(password|pass|pwd|passphrase)\s*[:=]') { $pwdRedacted++; continue }
+        # Detect headers first so a section boundary always clears pending split-password skip
+        $isUmbrellaHdr = ($hdrLine -match '(?i)^authorized\s+administrators?\s+(and|&)\s+(standard\s+)?users?\s*:?$')
+        $isAdminHdr    = ($hdrLine -match $adminHdrRx)
+        $isUserHdr     = ($hdrLine -match $userHdrRx)
+        $isSvcHdr      = ($hdrLine -match $svcHdrRx)
+        $isOtherHdr    = ($hdrLine -match $otherHdrRx)
+        if ($isUmbrellaHdr -or $isAdminHdr -or $isUserHdr -or $isSvcHdr -or $isOtherHdr) {
+            $skipNextPasswordLine = $false
+            if ($isUmbrellaHdr) { $section = ''; continue }
+            if ($isAdminHdr)    { $section = 'admins'; $seenAdminSec = $true; continue }
+            if ($isUserHdr)     { $section = 'users'; $seenUserSec = $true; continue }
+            if ($isSvcHdr)      { $section = 'services'; $seenSvcSec = $true; continue }
+            $section = ''; continue
+        }
 
-        # Umbrella section title "Authorized Administrators and Users" is NOT a list header or username
-        if ($hdrLine -match '(?i)^authorized\s+administrators?\s+(and|&)\s+(standard\s+)?users?\s*:?$') { $section = ''; continue }
+        # Split-line password value immediately following bare "Password:" / "Pass:" line
+        if ($skipNextPasswordLine) {
+            $skipNextPasswordLine = $false
+            continue
+        }
 
-        # Section headers
-        if ($hdrLine -match '(?i)^(authorized\s+)?(domain\s+|local\s+)?admin(istrator)?s?\s*:?$') { $section = 'admins'; $seenAdminSec = $true; continue }
-        if ($hdrLine -match '(?i)^(authorized\s+)?(standard\s+|regular\s+|domain\s+|local\s+)?users?\s*:?$') { $section = 'users'; $seenUserSec = $true; continue }
-        if ($hdrLine -match '(?i)^(critical|required|essential|scored)\s+services?\s*:?$') { $section = 'services'; $seenSvcSec = $true; continue }
-        if ($hdrLine -match '(?i)^(forensic|scenario|competition|scoring|guidelines|prohibited|software|notes?|readme|overview|instructions?|background|rules?|security\s+policy|tasks?)\b.*:?$') { $section = ''; continue }
+        # Bare password label line ("Password:" with value on next line)
+        if ($hdrLine -match $barePwdRx) {
+            $pwdRedacted++
+            $skipNextPasswordLine = $true
+            continue
+        }
 
-        if (-not $section) { continue }
+        # Leading password line ("password: ...") is ALWAYS dropped before any processing or logging
+        if ($hdrLine -match $leadPwdRx) {
+            $pwdRedacted++
+            continue
+        }
+
+        # Prose outside explicit sections: extract positive required services (never negated, never passwords)
+        if (-not $section) {
+            if ($line -match $inlinePwdRx) { $pwdRedacted++; continue }
+            if (($line -match $proseReqRx) -and ($line -notmatch $negatedSvcRx)) {
+                $pm = Map-CriticalServiceName -Label $line
+                if ($pm.Matched) {
+                    $seenSvcSec = $true
+                    foreach ($cn in $pm.CanonicalNames)   { & $addUnique $critServices $cn }
+                    foreach ($ms in $pm.Services)         { & $addUnique $mappedSvcs $ms }
+                    foreach ($mf in $pm.Features)         { & $addUnique $protFeats  $mf }
+                    foreach ($fk in $pm.FirewallKeywords) { & $addUnique $fwKeywords $fk }
+                }
+            }
+            continue
+        }
 
         # Handle "None" / "N/A" inside a section
         if ($hdrLine -match '(?i)^(none|n/a|none\s+listed|no\s+critical\s+services)\.?$') {
@@ -912,22 +979,24 @@ function Import-ScenarioReadme {
 
         if ($section -eq 'admins' -or $section -eq 'users') {
             $itemLine = ($line -replace '^[\-\*\+]\s+', '' -replace '^\d+[\.\)]\s+', '').Trim()
-            # Drop any inline password fragment
-            if ($itemLine -match '(?i)\b(password|pass|pwd)\s*[:=]') {
+            # Drop any inline password fragment AND any separator before it ("orbit.reader - password: ...")
+            if ($itemLine -match $inlinePwdRx) {
                 $pwdRedacted++
-                $itemLine = [regex]::Replace($itemLine, '(?i)\b(password|pass|pwd)\s*[:=].*$', '').Trim()
+                $itemLine = [regex]::Replace($itemLine, $stripPwdRx, '').Trim()
+                $itemLine = ($itemLine -replace '[\s\-\|:;,]+$', '').Trim()
             }
             $isYou = ($itemLine -match '__YOU_MARKER__')
             $itemLine = ($itemLine -replace '__YOU_MARKER__', '').Trim()
-            # Drop leftover unclosed parenthetical fragment
+            # Drop leftover unclosed parenthetical fragment and trailing separators
             $itemLine = [regex]::Replace($itemLine, '\(.*$', '').Trim()
+            $itemLine = ($itemLine -replace '[\s\-\|:;,]+$', '').Trim()
             if (-not $itemLine) { continue }
             # Support login-first tables (tab separated)
             $firstCol = ($itemLine -split "`t")[0].Trim()
             if (-not $firstCol) { continue }
             # Reject obvious prose or header lines inside user lists
             if ($firstCol -match '^(?i)(username|user\s*name|account|login|logon\s*name|name|role)$') { continue }
-            if ($firstCol -match '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$') {
+            if ($firstCol -match $validUserRx) {
                 if ($isYou) { $youUser = $firstCol }
                 if ($section -eq 'admins') { & $addUnique $admins $firstCol }
                 else { & $addUnique $users $firstCol }
@@ -938,13 +1007,29 @@ function Import-ScenarioReadme {
         } elseif ($section -eq 'services') {
             $svcLine = ($line -replace '^[\-\*\+]\s+', '' -replace '^\d+[\.\)]\s+', '' -replace '__YOU_MARKER__', '').Trim()
             if (-not $svcLine -or $svcLine -match '^(?i)(service|service\s*name|description)$') { continue }
-            & $addUnique $critServices $svcLine
+            # Never emit inline password markers or secrets in CriticalServices, UnrecognizedServices, or Notes
+            $hadInlinePwd = $false
+            if ($svcLine -match $inlinePwdRx) {
+                $hadInlinePwd = $true
+                $pwdRedacted++
+                $svcLine = [regex]::Replace($svcLine, $stripPwdRx, '').Trim()
+                $svcLine = ($svcLine -replace '[\s\-\|:;,]+$', '').Trim()
+                if (-not $svcLine) { continue }
+            }
+            # Ignore negated service statements (e.g. "DNS is not required")
+            if ($svcLine -match $negatedSvcRx) { continue }
             $m = Map-CriticalServiceName -Label $svcLine
             if ($m.Matched) {
+                if ($hadInlinePwd) {
+                    foreach ($cn in $m.CanonicalNames) { & $addUnique $critServices $cn }
+                } else {
+                    & $addUnique $critServices $svcLine
+                }
                 foreach ($ms in $m.Services)         { & $addUnique $mappedSvcs $ms }
                 foreach ($mf in $m.Features)         { & $addUnique $protFeats  $mf }
                 foreach ($fk in $m.FirewallKeywords) { & $addUnique $fwKeywords $fk }
-            } else {
+            } elseif (-not $hadInlinePwd) {
+                & $addUnique $critServices $svcLine
                 & $addUnique $unrecSvcs $svcLine
                 & $addUnique $flags 'README_PARTIAL'
                 & $addUnique $warnings "Unrecognized critical service '$svcLine' - verify manually before stopping services"
@@ -952,12 +1037,14 @@ function Import-ScenarioReadme {
         }
     }
 
-    # Check admin/user overlap
+    # Check admin/user overlap (compare both full qualified names and short names)
     foreach ($a in $admins) {
+        $aShort = ($a -split '\\')[-1] -replace '@.*$', ''
         foreach ($u in $users) {
-            if ($a -ieq $u) {
+            $uShort = ($u -split '\\')[-1] -replace '@.*$', ''
+            if ($a -ieq $u -or $aShort -ieq $uShort) {
                 & $addUnique $flags 'README_AMBIGUOUS'
-                & $addUnique $warnings "User '$a' appears in both Authorized Administrators and Authorized Users - treating as Admin for review"
+                & $addUnique $warnings "User '$a' appears in both Authorized Administrators and Authorized Users - withholding automatic account diff"
             }
         }
     }
@@ -966,29 +1053,29 @@ function Import-ScenarioReadme {
     if (-not $seenUserSec)  { & $addUnique $flags 'README_SECTION'; & $addUnique $warnings 'Authorized Users section not found in README' }
     if (-not $seenSvcSec)   { & $addUnique $flags 'README_SECTION'; & $addUnique $warnings 'Critical Services: none found in README (verify scenario text manually)' }
 
-    $primaryStatus = Resolve-ReadmePrimaryStatus -Flags @($flags)
+    $primaryStatus = Resolve-ReadmePrimaryStatus -Flags ([string[]]$flags.ToArray())
     return [pscustomobject]@{
         schemaVersion         = 1
         status                = $primaryStatus
         source                = $SourcePath
-        candidates            = @($SourcePath)
+        candidates            = [string[]]@($SourcePath)
         you                   = $youUser
-        admins                = @($admins)
-        users                 = @($users)
-        criticalServices      = @($critServices)
-        mappedServices        = @($mappedSvcs)
-        protectedFeatures     = @($protFeats)
-        firewallKeywords      = @($fwKeywords)
-        unrecognizedServices  = @($unrecSvcs)
+        admins                = [string[]]$admins.ToArray()
+        users                 = [string[]]$users.ToArray()
+        criticalServices      = [string[]]$critServices.ToArray()
+        mappedServices        = [string[]]$mappedSvcs.ToArray()
+        protectedFeatures     = [string[]]$protFeats.ToArray()
+        firewallKeywords      = [string[]]$fwKeywords.ToArray()
+        unrecognizedServices  = [string[]]$unrecSvcs.ToArray()
         passwordLinesRedacted = $pwdRedacted
-        statusFlags           = @($flags)
-        warnings              = @($warnings)
+        statusFlags           = [string[]]$flags.ToArray()
+        warnings              = [string[]]$warnings.ToArray()
         explicitEmptyAdmins   = $emptyAdminSec
         explicitEmptyUsers    = $emptyUserSec
         explicitEmptyServices = $emptySvcSec
         hasAuthorizedText     = $hasAuthText
-        conflictCategories    = @()
-        remoteUrls            = @()
+        conflictCategories    = [string[]]@()
+        remoteUrls            = [string[]]@()
     }
 }
 
@@ -1111,19 +1198,19 @@ function Find-ScenarioReadme {
             $fl.Add('README_MISSING')
             $wn.Add('No local competition/deployment README found; continuing with standard Windows Server 2022 checks.')
         }
-        $pSt = Resolve-ReadmePrimaryStatus -Flags @($fl)
+        $pSt = Resolve-ReadmePrimaryStatus -Flags ([string[]]$fl.ToArray())
         return [pscustomobject]@{
-            schemaVersion = 1; status = $pSt; source = $ExplicitPath; candidates = @($candidateFiles); you = $null; admins = @(); users = @()
-            criticalServices = @(); mappedServices = @(); protectedFeatures = @(); firewallKeywords = @(); unrecognizedServices = @()
-            passwordLinesRedacted = 0; statusFlags = @($fl); warnings = @($wn)
-            conflictCategories = @(); remoteUrls = @($remoteUrls); explicitEmptyAdmins = $false; explicitEmptyUsers = $false; explicitEmptyServices = $false; hasAuthorizedText = $false
+            schemaVersion = 1; status = $pSt; source = $ExplicitPath; candidates = [string[]]$candidateFiles.ToArray(); you = $null; admins = [string[]]@(); users = [string[]]@()
+            criticalServices = [string[]]@(); mappedServices = [string[]]@(); protectedFeatures = [string[]]@(); firewallKeywords = [string[]]@(); unrecognizedServices = [string[]]@()
+            passwordLinesRedacted = 0; statusFlags = [string[]]$fl.ToArray(); warnings = [string[]]$wn.ToArray()
+            conflictCategories = [string[]]@(); remoteUrls = [string[]]$remoteUrls.ToArray(); explicitEmptyAdmins = $false; explicitEmptyUsers = $false; explicitEmptyServices = $false; hasAuthorizedText = $false
         }
     }
 
     if ($parsedList.Count -eq 1) {
         $one = $parsedList[0]
-        $one.remoteUrls = @($remoteUrls)
-        $one.candidates = @($candidateFiles)
+        $one.remoteUrls = [string[]]$remoteUrls.ToArray()
+        $one.candidates = [string[]]$candidateFiles.ToArray()
         return $one
     }
 
@@ -1242,14 +1329,30 @@ function Invoke-ReadmeAudit {
     }
 
     # Account comparison (report-only - NEVER auto-deletes or resets passwords)
+    if ($ReadmeObj.status -eq 'README_AMBIGUOUS' -or $ReadmeObj.statusFlags -contains 'README_AMBIGUOUS') {
+        Add-AuditResult 'WARN' 'README/Account' 'Withholding automatic account comparison because README account list is ambiguous (review manually)'
+        return
+    }
     $canCompareAdmins = ($ReadmeObj.conflictCategories -notcontains 'admins') -and ($ReadmeObj.admins.Count -gt 0 -or $ReadmeObj.explicitEmptyAdmins)
     $canCompareUsers  = ($ReadmeObj.conflictCategories -notcontains 'users')  -and ($ReadmeObj.users.Count -gt 0 -or $ReadmeObj.explicitEmptyUsers)
     if (-not $canCompareAdmins -and -not $canCompareUsers) { return }
+    if ($canCompareAdmins -and -not $canCompareUsers) {
+        Add-AuditResult 'INFO' 'README/Account' 'Authorized Users list is incomplete/missing; treating standard-user authorization as unknown'
+    }
 
     $authAdmins = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     $authAll    = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
-    foreach ($a in @($ReadmeObj.admins)) { [void]$authAdmins.Add($a); [void]$authAll.Add($a) }
-    foreach ($u in @($ReadmeObj.users))  { [void]$authAll.Add($u) }
+    foreach ($a in @($ReadmeObj.admins)) {
+        [void]$authAdmins.Add($a); [void]$authAll.Add($a)
+        $aShort = ($a -split '\\')[-1] -replace '@.*$', ''
+        if ($aShort) { [void]$authAdmins.Add($aShort); [void]$authAll.Add($aShort) }
+    }
+    foreach ($u in @($ReadmeObj.users)) {
+        [void]$authAll.Add($u)
+        $uShort = ($u -split '\\')[-1] -replace '@.*$', ''
+        if ($uShort) { [void]$authAll.Add($uShort) }
+    }
+    $youShort = if ($ReadmeObj.you) { ($ReadmeObj.you -split '\\')[-1] -replace '@.*$', '' } else { $null }
 
     $hostUsers  = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     $hostAdmins = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
@@ -1294,22 +1397,24 @@ function Invoke-ReadmeAudit {
 
     if ($canCompareAdmins) {
         foreach ($ha in $hostAdmins) {
-            if (-not $authAdmins.Contains($ha) -and $ha -ine $ReadmeObj.you) {
+            if (-not $authAdmins.Contains($ha) -and $ha -ine $ReadmeObj.you -and (-not $youShort -or $ha -ine $youShort)) {
                 Add-AuditResult 'FAIL' 'README/Admin' "UNLISTED_ADMIN: '$ha' is in Administrators but not in README Authorized Administrators (review manually)"
             }
         }
-        foreach ($ra in $authAdmins) {
-            if (-not $hostUsers.Contains($ra)) { [void]$missingUsers.Add($ra) }
-            elseif (-not $hostAdmins.Contains($ra)) { Add-AuditResult 'WARN' 'README/Admin' "WRONG_GROUP: Authorized admin '$ra' is not a member of Administrators" }
+        foreach ($ra in @($ReadmeObj.admins)) {
+            $raShort = ($ra -split '\\')[-1] -replace '@.*$', ''
+            if (-not $hostUsers.Contains($ra) -and -not $hostUsers.Contains($raShort)) { [void]$missingUsers.Add($ra) }
+            elseif (-not $hostAdmins.Contains($ra) -and -not $hostAdmins.Contains($raShort)) { Add-AuditResult 'WARN' 'README/Admin' "WRONG_GROUP: Authorized admin '$ra' is not a member of Administrators" }
         }
     }
     if ($canCompareUsers -and $canCompareAdmins) {
         foreach ($hu in $hostEnabled) {
             if (-not $authAll.Contains($hu)) { $unlistedUsers.Add($hu) }
         }
-        foreach ($ru in $authAll) {
-            if (-not $hostUsers.Contains($ru)) { if (-not $missingUsers.Contains($ru)) { $missingUsers.Add($ru) } }
-            elseif (-not $hostEnabled.Contains($ru)) { Add-AuditResult 'WARN' 'README/Account' "DISABLED_AUTHORIZED: '$ru' is listed in README but currently disabled" }
+        foreach ($ru in @($ReadmeObj.admins) + @($ReadmeObj.users)) {
+            $ruShort = ($ru -split '\\')[-1] -replace '@.*$', ''
+            if (-not $hostUsers.Contains($ru) -and -not $hostUsers.Contains($ruShort)) { if (-not $missingUsers.Contains($ru)) { $missingUsers.Add($ru) } }
+            elseif (-not $hostEnabled.Contains($ru) -and -not $hostEnabled.Contains($ruShort)) { Add-AuditResult 'WARN' 'README/Account' "DISABLED_AUTHORIZED: '$ru' is listed in README but currently disabled" }
         }
         foreach ($uu in $unlistedUsers) {
             $renameMatch = $null
@@ -1876,6 +1981,7 @@ Register-ProtectedServicesFromReadme -ReadmeObj $script:ReadmeData -ExtraCritica
 if ($ParseReadmeOnly) {
     $contract = ConvertTo-ReadmeContractObject -ReadmeObj $script:ReadmeData
     if ($ReadmeJson) {
+        try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false) } catch {}
         Write-Output ($contract | ConvertTo-Json -Depth 5)
     } else {
         Write-Host ("README_STATUS: {0}" -f $contract.Status) -ForegroundColor Cyan

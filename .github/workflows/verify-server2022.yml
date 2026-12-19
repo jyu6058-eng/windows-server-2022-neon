@@ -68,7 +68,7 @@ jobs:
           $p = Join-Path $PWD 'Windows-Server-2022.ps1'
           $t = $null; $e = $null
           $ast = [System.Management.Automation.Language.Parser]::ParseFile($p, [ref]$t, [ref]$e)
-          $fnNames = @('Write-Log','Format-RegDisplay','Read-PolEntries','Write-PolEntries','Open-RegKey','Get-RegValSafe','ConvertTo-DWordInt32','ConvertTo-RegKind','Test-RegValuesEqual','Save-JsonManifest','Set-HardenedReg','Remove-HardenedReg','Invoke-RegManifestRestore','Build-HardenedUserRights','Repair-PolFile','Get-FileSha256','Convert-HtmlToPlainText','Resolve-LocalUrlShortcut','Map-CriticalServiceName','Resolve-ReadmePrimaryStatus','ConvertTo-ReadmeContractObject','Import-ScenarioReadme','Find-ScenarioReadme','Test-PossibleRename')
+          $fnNames = @('Write-Log','Format-RegDisplay','Read-PolEntries','Write-PolEntries','Open-RegKey','Get-RegValSafe','ConvertTo-DWordInt32','ConvertTo-RegKind','Test-RegValuesEqual','Save-JsonManifest','Set-HardenedReg','Remove-HardenedReg','Invoke-RegManifestRestore','Build-HardenedUserRights','Repair-PolFile','Get-FileSha256','Convert-HtmlToPlainText','Resolve-LocalUrlShortcut','ConvertTo-StringArray','Map-CriticalServiceName','Resolve-ReadmePrimaryStatus','ConvertTo-ReadmeContractObject','Import-ScenarioReadme','Find-ScenarioReadme','Test-PossibleRename')
           $script:LogLines = New-Object System.Collections.Generic.List[string]
           $script:LogFile = $null
           $script:RegHistory = New-Object System.Collections.Generic.List[object]
@@ -177,6 +177,70 @@ jobs:
               "Authorized Administrators:`n  mallory`nAuthorized Users:`n  bob`nCritical Services:`n  DNS" | Set-Content -LiteralPath (Join-Path $confDir 'README-2.txt') -Encoding UTF8
               $confRes = Find-ScenarioReadme -SearchRoots @($confDir)
               if ($confRes.status -ne 'README_CONFLICT' -or $confRes.admins.Count -ne 0 -or ($confRes.users -join ',') -ne 'bob') { throw 'Conflict detection failed' }
+
+              # 2b. Extended synthetic parse-only suite (split/inline credentials, bracketed headers, Unicode/domain IDs, prose vs negated services, strict PS 5.1 JSON arrays)
+              function Invoke-ParseJsonTest([string]$FilePath) {
+                  $psi = New-Object System.Diagnostics.ProcessStartInfo
+                  $psi.FileName = 'powershell.exe'
+                  $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$p`" -ParseReadmeOnly -ReadmePath `"$FilePath`" -ReadmeJson"
+                  $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+                  $psi.StandardOutputEncoding = [Text.Encoding]::UTF8; $psi.StandardErrorEncoding = [Text.Encoding]::UTF8
+                  $psi.UseShellExecute = $false
+                  $pr = [System.Diagnostics.Process]::Start($psi)
+                  $so = $pr.StandardOutput.ReadToEnd(); $se = $pr.StandardError.ReadToEnd(); $pr.WaitForExit()
+                  if ($se.Trim()) { throw "Unexpected stderr: $se" }
+                  if ($so -match 'CANARY_|(?i)\bpassword\s*[:=]') { throw "Credential/marker leaked in output: $so" }
+                  foreach ($k in 'Candidates','AuthorizedAdmins','AuthorizedUsers','CriticalServices','ServiceNames','ProtectedFeatures','UnrecognizedServices','FirewallKeywords','Notes','StatusFlags') {
+                      if ($so -notmatch "`"$k`"\s*:\s*\[") { throw "Field $k is not a JSON array: $so" }
+                  }
+                  return [pscustomobject]@{ Exit = $pr.ExitCode; Raw = $so; Obj = ($so | ConvertFrom-Json) }
+              }
+
+              $fSplit = Join-Path $td 'README-split-prose.html'
+              $spLines = @(
+                  '<!doctype html><html><body>',
+                  '<p>The host must keep FTP running for feeds.</p>',
+                  '<h2>Authorized Administrators and Users</h2>',
+                  '<pre><b>Authorized Administrators:</b>',
+                  'ops.lead (you)',
+                  'Password:',
+                  'CANARY_SPLIT_VALUE',
+                  '<b>Authorized Users:</b>',
+                  'reader.one - password: CANARY_DASH_VALUE',
+                  '</pre><h3>Critical Services</h3><ul><li>Print Spooler</li><li>DNS</li></ul></body></html>'
+              )
+              [IO.File]::WriteAllText($fSplit, ($spLines -join "`n"), (New-Object Text.UTF8Encoding($false)))
+              $rSp = Invoke-ParseJsonTest $fSplit
+              if ($rSp.Obj.Status -ne 'README_OK' -or $rSp.Obj.You -ne 'ops.lead' -or ($rSp.Obj.AuthorizedAdmins -join ',') -ne 'ops.lead' -or ($rSp.Obj.AuthorizedUsers -join ',') -ne 'reader.one' -or $rSp.Obj.ServiceNames -notcontains 'FTPSVC' -or $rSp.Obj.ServiceNames -notcontains 'Spooler' -or $rSp.Obj.PasswordLinesRedacted -ne 2) { throw "Split/prose test failed: $($rSp.Raw)" }
+
+              $fQual = Join-Path $td 'README-qualified.txt'
+              $uEtoile = "CORP\" + [char]0x00E9 + "toile.reader"
+              [IO.File]::WriteAllText($fQual, "[admins]`nCORP\ops.lead`n[users]`n$uEtoile`nCritical Services:`nDNS`n", (New-Object Text.UTF8Encoding($false)))
+              $rQ = Invoke-ParseJsonTest $fQual
+              if ($rQ.Obj.Status -ne 'README_OK' -or ($rQ.Obj.AuthorizedAdmins -join ',') -ne 'CORP\ops.lead' -or ($rQ.Obj.AuthorizedUsers -join ',') -ne $uEtoile) { throw "Qualified/Unicode test failed: $($rQ.Raw)" }
+
+              $fNeg = Join-Path $td 'README-negated.txt'
+              [IO.File]::WriteAllText($fNeg, "[admins]`nops.lead (you)`n[users]`nreader.one`nCritical Services:`nOpenSSH`nDNS is not required`n", (New-Object Text.UTF8Encoding($false)))
+              $rN = Invoke-ParseJsonTest $fNeg
+              if ($rN.Obj.Status -ne 'README_OK' -or ($rN.Obj.ServiceNames -join ',') -ne 'sshd') { throw "Negated service test failed: $($rN.Raw)" }
+
+              $fAmb = Join-Path $td 'README-ambig-bracket.txt'
+              [IO.File]::WriteAllText($fAmb, "[admins]`nsame.user`n[users]`nsame.user`n", (New-Object Text.UTF8Encoding($false)))
+              $rAb = Invoke-ParseJsonTest $fAmb
+              if ($rAb.Obj.Status -ne 'README_AMBIGUOUS') { throw "Bracket ambiguous test failed: $($rAb.Raw)" }
+
+              $fInc = Join-Path $td 'README-incomplete.txt'
+              [IO.File]::WriteAllText($fInc, "[admins]`nops.lead`n", (New-Object Text.UTF8Encoding($false)))
+              $rIn = Invoke-ParseJsonTest $fInc
+              if ($rIn.Obj.Status -ne 'README_PARTIAL' -or ($rIn.Obj.AuthorizedAdmins -join ',') -ne 'ops.lead' -or $rIn.Obj.AuthorizedUsers.Count -ne 0) { throw "Incomplete test failed: $($rIn.Raw)" }
+
+              $fRed = Join-Path $td 'README-svc-redaction.txt'
+              [IO.File]::WriteAllText($fRed, "[admins]`nops.lead`n[users]`nreader.one`nCritical Services:`nSynthetic transport password: CANARY_SVC_VALUE`n", (New-Object Text.UTF8Encoding($false)))
+              $rRd = Invoke-ParseJsonTest $fRed
+              if ($rRd.Obj.PasswordLinesRedacted -ne 1 -or $rRd.Obj.CriticalServices.Count -ne 0) { throw "Service redaction test failed: $($rRd.Raw)" }
+
+              $rRm = Invoke-ParseJsonTest $fixUrlWeb
+              if ($rRm.Exit -ne 1 -or $rRm.Obj.Status -ne 'README_ERROR' -or $rRm.Obj.Candidates.Count -ne 0) { throw "Remote .url JSON array test failed: $($rRm.Raw)" }
 
               New-Item -Path $regTestKey -Force | Out-Null
               $wk = Open-RegKey -Path $regTestKey -Writable $true -Create $true

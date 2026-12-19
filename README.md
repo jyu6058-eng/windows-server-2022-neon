@@ -1,4 +1,4 @@
-# Windows Server 2022 Defense (`Windows-Server-2022.ps1` v1.1.0)
+# Windows Server 2022 Defense (`Windows-Server-2022.ps1` v1.1.1)
 
 Single-file, zero-dependency **Windows Server 2022-only** security audit, offline competition/deployment README parser, real-environment hardening, and fail-closed rollback script.
 
@@ -27,10 +27,10 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\Windows-Serve
 (Get-FileHash "$env:TEMP\Windows-Server-2022.ps1" -Algorithm SHA256).Hash
 ```
 
-Expected SHA-256 (`v1.1.0`):
+Expected SHA-256 (`v1.1.1`):
 
 ```text
-285C4D91CF44900C562FFA891802AE27586AC48FB550FB582069169056557A73
+0348AF6150C158DC701B53FBAEE9D9CA90CD32FCE7728505A9D15BFD0934E86E
 ```
 
 ### 3. Common Modes (after downloading to `$env:TEMP\Windows-Server-2022.ps1`)
@@ -60,7 +60,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\Windows-Serve
 - **Bounded local-only discovery:** automatically checks Desktop, Public Desktop, user Desktops, Documents, `C:\aeacus`, `C:\CyberPatriot`, and the script folder (max 32 files, 2 MiB file limit, skips symlinks/reparse points) for `.html`, `.htm`, `.txt`, `.md`, and local `file:///` `.url` shortcuts.
 - **Web-only `.url` and UNC rejection:** never launches shortcuts, never opens a browser, and never fetches remote URLs or UNC shares. If a web-only `https://...` `.url` shortcut is found, it fails closed (`README_ERROR` / `README_REMOTE_URL`) and tells the operator to save the page as local HTML in their browser (`Ctrl+S`) and re-run with `-ReadmePath <saved.html>`.
 - **Aligned team CLI & JSON contract:** supports `-ReadmePath`, `-NoReadme`, `-ParseReadmeOnly`, `-ReadmeJson`, `-ExportReadmeJson`, `-CriticalService`, and `-AllowDomainChanges`. Emits aligned status codes (`README_OK`, `README_PARTIAL`, `README_AMBIGUOUS`, `README_CONFLICT`, `README_MISSING`, `README_SKIPPED`, `README_ERROR`) and JSON keys (`Status`, `Path`, `Candidates`, `AuthorizedAdmins`, `AuthorizedUsers`, `CriticalServices`, `ServiceNames`, `FirewallKeywords`, `PasswordLinesRedacted`, `Notes`, `You`, `ProtectedFeatures`, `UnrecognizedServices`, `StatusFlags`, `SchemaVersion`).
-- **CyberPatriot / Real-World Traps Handled:** ignores umbrella `"Authorized Administrators and Users"` headings, strips parenthetical & multi-line comments (e.g., `carol (Hey...\n...)`) while preserving `(you)`, drops and counts `password:` lines without ever printing or logging secrets, flags possible renamed users (e.g., `mr.stevenson` <-> `stanley.stevenson`), protects scoring-engine accounts (`magistrate`, `aeacus`, `cyberpatriot`, `ccsclient`) and DC system accounts (`krbtgt`, RID `500-504`, computer accounts, gMSAs), fails closed on conflicting READMEs (`README_CONFLICT`), and never auto-deletes users or resets passwords.
+- **CyberPatriot / Real-World Traps Handled:** recognizes plain, markdown, and bracketed (`[admins]`/`[users]`/`[services]`) section headers, ignores umbrella `"Authorized Administrators and Users"` headings, preserves domain-qualified (`DOMAIN\user`), UPN, and Unicode usernames, strips parenthetical & multi-line comments while preserving `(you)`, redacts split-line (`Password:\n<value>`) and inline (`password:`/`pass:`/`pwd:`) credentials across all sections without ever emitting secrets or password markers, extracts required services from prose while ignoring negated statements (`DNS is not required`), treats incomplete account lists as unknown, flags possible renamed users (`mr.stevenson` <-> `stanley.stevenson`), protects scoring-engine accounts (`magistrate`, `aeacus`, `cyberpatriot`, `ccsclient`) and DC system accounts (`krbtgt`, RID `500-504`, computer accounts, gMSAs), fails closed on conflicting/ambiguous READMEs, emits strict PowerShell 5.1 JSON arrays, and never auto-deletes users or resets passwords.
 
 ---
 
