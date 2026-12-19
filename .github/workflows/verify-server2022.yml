@@ -232,7 +232,7 @@ jobs:
       - name: Live read-only dry-run preview on Windows Server 2022
         shell: powershell
         run: |
-          $out = & .\Windows-Server-2022.ps1 -SkipAudit -NoReadme -CriticalService WebDAV -NoLog *>&1
+          $out = & .\Windows-Server-2022.ps1 -SkipAudit -NoReadme -CriticalService RemoteRegistry -NoLog *>&1
           $ec = $LASTEXITCODE
           $errs = @($out | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] })
           $lines = @($out | ForEach-Object { "$_" })
@@ -241,6 +241,6 @@ jobs:
           if ($ec -ne 0 -or $errs.Count -gt 0) { $errs | ForEach-Object { Write-Error $_ }; exit 1 }
           if (-not ($lines | Where-Object { $_ -match 'DRY RUN complete: 0 changes were made' })) { Write-Error 'Missing dry-run completion line'; exit 1 }
           if (-not ($lines | Where-Object { $_ -match 'AllowDomainChanges:\s*False' })) { Write-Error 'AllowDomainChanges default must be False'; exit 1 }
-          if (-not ($lines | Where-Object { $_ -match '\[PROTECTED\] Kept service WebClient' })) { Write-Error 'CriticalService protection failed in dry-run'; exit 1 }
+          if (-not ($lines | Where-Object { $_ -match '\[PROTECTED\] Kept service Remote Registry' })) { Write-Error 'CriticalService protection failed in dry-run'; exit 1 }
           $global:LASTEXITCODE = 0
           exit 0
