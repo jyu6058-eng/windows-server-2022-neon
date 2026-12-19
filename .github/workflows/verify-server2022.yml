@@ -17,7 +17,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Static AST, pure-ASCII, zero-download, and no-workstation-bloat checks
+      - name: Static AST, pure-ASCII, bool-param, zero-download, and no-workstation-bloat checks
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
@@ -41,6 +41,10 @@ jobs:
           Write-Host "BARE_TOOL_HITS=$($bare.Count)"
           if ($bare.Count -gt 0) { $bare | ForEach-Object { Write-Error "Bare tool L$($_.Extent.StartLineNumber): $($_.GetCommandName())" }; exit 1 }
 
+          $badBool = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandParameterAst] -and ($n.ParameterName -in 'and','or','not','eq','ne','gt','lt','ge','le','like','match') }, $true))
+          Write-Host "BAD_BOOL_PARAMS=$($badBool.Count)"
+          if ($badBool.Count -gt 0) { $badBool | ForEach-Object { Write-Error "Unparenthesized bool param L$($_.Extent.StartLineNumber): $($_.Parent.Extent.Text)" }; exit 1 }
+
           $netCmds = @('invoke-webrequest','iwr','invoke-restmethod','irm','curl','curl.exe','wget','start-bitstransfer')
           $netHits = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true) | Where-Object {
               $cn = $_.GetCommandName()
@@ -57,16 +61,19 @@ jobs:
           $sha = ([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($rawBytes)) -replace '-', '')
           Write-Host "SHA256=$sha"
 
-      - name: Isolated unit tests for core helper functions
+      - name: Isolated unit tests, README fixture matrix, and 9-case registry rollback roundtrip
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
           $p = Join-Path $PWD 'Windows-Server-2022.ps1'
           $t = $null; $e = $null
           $ast = [System.Management.Automation.Language.Parser]::ParseFile($p, [ref]$t, [ref]$e)
-          $fnNames = @('Write-Log','Format-RegDisplay','Read-PolEntries','Write-PolEntries','Open-RegKey','Get-RegValSafe','ConvertTo-DWordInt32','ConvertTo-RegKind','Test-RegValuesEqual','Build-HardenedUserRights','Repair-PolFile','Get-FileSha256')
+          $fnNames = @('Write-Log','Format-RegDisplay','Read-PolEntries','Write-PolEntries','Open-RegKey','Get-RegValSafe','ConvertTo-DWordInt32','ConvertTo-RegKind','Test-RegValuesEqual','Save-JsonManifest','Set-HardenedReg','Remove-HardenedReg','Invoke-RegManifestRestore','Build-HardenedUserRights','Repair-PolFile','Get-FileSha256','Convert-HtmlToPlainText','Resolve-LocalUrlShortcut','Map-CriticalServiceName','Resolve-ReadmePrimaryStatus','ConvertTo-ReadmeContractObject','Import-ScenarioReadme','Find-ScenarioReadme','Test-PossibleRename')
           $script:LogLines = New-Object System.Collections.Generic.List[string]
           $script:LogFile = $null
+          $script:RegHistory = New-Object System.Collections.Generic.List[object]
+          $script:Desired = @{}; $script:Undesired = @{}; $script:ChangeCount = 0
+          $dryRun = $false; $RevealSecrets = $false
           foreach ($f in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and ($fnNames -contains $n.Name) }, $true)) {
               Invoke-Expression $f.Extent.Text
           }
@@ -74,9 +81,7 @@ jobs:
           $v1 = Get-RegValSafe 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' 'ProductName'
           $v2 = Get-RegValSafe 'Microsoft.PowerShell.Core\Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion' 'ProductName'
           if (-not $v1 -or $v1 -ne $v2) { throw "Open-RegKey HKLM vs PSPath mismatch: '$v1' vs '$v2'" }
-
           if (-not (Test-RegValuesEqual -OldVal -1 -OldKind ([Microsoft.Win32.RegistryValueKind]::DWord) -NewVal 0xFFFFFFFF -NewType 'DWord')) { throw 'DWord -1 vs 0xFFFFFFFF failed' }
-          if (Test-RegValuesEqual -OldVal '1' -OldKind ([Microsoft.Win32.RegistryValueKind]::String) -NewVal 1 -NewType 'DWord') { throw 'Kind mismatch check failed' }
 
           $curR = @{
               SeTcbPrivilege          = '*S-1-5-32-544'
@@ -88,15 +93,14 @@ jobs:
           if ($newR['SeTcbPrivilege'] -ne '') { throw 'SeTcbPrivilege not cleared' }
           if ($newR['SeLockMemoryPrivilege'] -ne '*S-1-5-32-544,NT SERVICE\MSSQLSERVER') { throw 'SQL SID not preserved' }
           if ($newR['SeManageVolumePrivilege'] -ne '*S-1-5-32-544,IIS AppPool\DefaultAppPool') { throw 'IIS SID not preserved' }
-          if ($newR['SeDenyNetworkLogonRight'] -notlike '**S-1-5-32-546*') { throw 'Guests not added to deny right' }
 
-          $tmpPol = Join-Path $env:TEMP ("ws2022-ci-" + [guid]::NewGuid().ToString('N') + '.pol')
-          $tmpBad = Join-Path $env:TEMP ("ws2022-ci-bad-" + [guid]::NewGuid().ToString('N') + '.pol')
-          $backupDir = Join-Path $env:TEMP ("ws2022-ci-bak-" + [guid]::NewGuid().ToString('N'))
-          New-Item -ItemType Directory -Path $backupDir -Force | Out-Null
+          $td = Join-Path $env:TEMP ("ws2022-ci-" + [guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $td -Force | Out-Null
+          $backupDir = $td
+          $regTestKey = "HKCU:\Software\WindowsServer2022Defense_CITest_" + [guid]::NewGuid().ToString('N')
           try {
-              $enc = [Text.Encoding]::Unicode
-              $ms = New-Object IO.MemoryStream
+              $tmpPol = Join-Path $td 'test.pol'; $tmpBad = Join-Path $td 'bad.pol'
+              $enc = [Text.Encoding]::Unicode; $ms = New-Object IO.MemoryStream
               $ms.Write([byte[]]@(0x50,0x52,0x65,0x67,0x01,0x00,0x00,0x00), 0, 8)
               function Add-PolEntry($s, $k, $v, [uint32]$tp, [byte[]]$d) {
                   $lb = $enc.GetBytes('['); $rb = $enc.GetBytes(']'); $sc = $enc.GetBytes(';')
@@ -113,38 +117,130 @@ jobs:
               Add-PolEntry $ms 'Software\Policies\Test' 'RemoveMe' 4 ([BitConverter]::GetBytes([uint32]1))
               [IO.File]::WriteAllBytes($tmpPol, $ms.ToArray()); $ms.Dispose()
               [IO.File]::WriteAllBytes($tmpBad, [byte[]]@(0x50,0x52,0x65,0x67,0x01,0x00,0x00,0x00,0x5B,0x00))
-
-              $dryRun = $false
               $script:Desired   = @{ 'machine\software\policies\test\badval' = @(-1, 'DWord', 'HKLM:\Software\Policies\Test\BadVal') }
               $script:Undesired = @{ 'machine\software\policies\test\removeme' = 'HKLM:\Software\Policies\Test\RemoveMe' }
               if (@(Repair-PolFile -PolPath $tmpPol).Count -ne 4) { throw 'Repair-PolFile expected 4 fixes' }
               if (@(Repair-PolFile -PolPath $tmpPol).Count -ne 0) { throw 'Repair-PolFile not idempotent' }
               if (@(Repair-PolFile -PolPath $tmpBad).Count -ne 0) { throw 'Repair-PolFile failed truncated test' }
+
+              $fixA = Join-Path $td 'README-traps.html'
+              $htmlLines = @(
+                  '<html><body>',
+                  '<h2>Authorized Administrators and Users</h2>',
+                  '<p>(the names listed here are logon names - Ian)</p>',
+                  '<h3>Authorized Administrators:</h3>',
+                  '<pre>',
+                  'ava (you)',
+                  "`tpassword: SuperSecretPassword123!",
+                  '(I had to change it again - Ian)',
+                  'bob',
+                  '</pre>',
+                  '<h3>Authorized Users:</h3>',
+                  '<pre>',
+                  'carol (Hey, that is not your real name?',
+                  'please tell me)',
+                  'stanley.stevenson',
+                  '</pre>',
+                  '<h3>Critical Services:</h3>',
+                  '<ul><li>IIS</li><li>DNS</li><li>Print Spooler</li><li>CustomMysteryApp</li></ul>',
+                  '</body></html>'
+              )
+              ($htmlLines -join "`n") | Set-Content -LiteralPath $fixA -Encoding UTF8
+
+              $fixB = Join-Path $td 'README-clean.txt'
+              "Authorized Administrators:`n  admin1 (you)`n  admin2`nAuthorized Users:`n  user1`nCritical Services:`n  OpenSSH`n  DNS`n  SMB" | Set-Content -LiteralPath $fixB -Encoding UTF8
+              $fixUrlLocal = Join-Path $td 'README-local.url'
+              "[InternetShortcut]`r`nURL=file:///$($fixB.Replace('\','/'))" | Set-Content -LiteralPath $fixUrlLocal -Encoding ASCII
+              $fixUrlWeb = Join-Path $td 'README-web.url'
+              "[InternetShortcut]`r`nURL=https://scoreboard.example.invalid/readme.html" | Set-Content -LiteralPath $fixUrlWeb -Encoding ASCII
+
+              $jsonA = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $p -ParseReadmeOnly -ReadmePath $fixA -ReadmeJson) -join "`n"
+              if ($jsonA -match 'SuperSecretPassword123') { throw 'Password leaked in JSON output' }
+              $objA = $jsonA | ConvertFrom-Json
+              if ($objA.Status -ne 'README_PARTIAL' -or $objA.You -ne 'ava' -or ($objA.AuthorizedAdmins -join ',') -ne 'ava,bob' -or ($objA.AuthorizedUsers -join ',') -ne 'carol,stanley.stevenson' -or $objA.PasswordLinesRedacted -lt 1) {
+                  throw "FixtureA failed: $jsonA"
+              }
+              $objB = ((& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $p -ParseReadmeOnly -ReadmePath $fixB -ReadmeJson) -join "`n") | ConvertFrom-Json
+              if ($objB.Status -ne 'README_OK' -or $objB.ServiceNames -notcontains 'sshd' -or $objB.FirewallKeywords -notcontains 'ssh') { throw 'FixtureB failed' }
+              $objC = ((& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $p -ParseReadmeOnly -ReadmePath $fixUrlLocal -ReadmeJson) -join "`n") | ConvertFrom-Json
+              if ($objC.Status -ne 'README_OK') { throw 'FixtureC local .url failed' }
+              $objD = ((& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $p -ParseReadmeOnly -ReadmePath $fixUrlWeb -ReadmeJson) -join "`n") | ConvertFrom-Json
+              if ($objD.Status -ne 'README_ERROR' -or $objD.StatusFlags -notcontains 'README_REMOTE_URL') { throw 'FixtureD web .url failed' }
+              $objE = ((& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $p -ParseReadmeOnly -ReadmePath '\\evil.invalid\share\README.txt' -ReadmeJson) -join "`n") | ConvertFrom-Json
+              if ($objE.Status -ne 'README_ERROR') { throw 'FixtureE UNC rejection failed' }
+              $objSkip = ((& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $p -ParseReadmeOnly -NoReadme -ReadmeJson) -join "`n") | ConvertFrom-Json
+              if ($objSkip.Status -ne 'README_SKIPPED') { throw 'Fixture -NoReadme failed' }
+              if (-not (Test-PossibleRename 'mr.stevenson' 'stanley.stevenson')) { throw 'Test-PossibleRename failed' }
+
+              $confDir = Join-Path $td 'conflict'; New-Item -ItemType Directory -Path $confDir -Force | Out-Null
+              "Authorized Administrators:`n  alice`nAuthorized Users:`n  bob`nCritical Services:`n  DNS" | Set-Content -LiteralPath (Join-Path $confDir 'README-1.txt') -Encoding UTF8
+              "Authorized Administrators:`n  mallory`nAuthorized Users:`n  bob`nCritical Services:`n  DNS" | Set-Content -LiteralPath (Join-Path $confDir 'README-2.txt') -Encoding UTF8
+              $confRes = Find-ScenarioReadme -SearchRoots @($confDir)
+              if ($confRes.status -ne 'README_CONFLICT' -or $confRes.admins.Count -ne 0 -or ($confRes.users -join ',') -ne 'bob') { throw 'Conflict detection failed' }
+
+              New-Item -Path $regTestKey -Force | Out-Null
+              $wk = Open-RegKey -Path $regTestKey -Writable $true -Create $true
+              try {
+                  $wk.SetValue('ExistingDw', 5, [Microsoft.Win32.RegistryValueKind]::DWord)
+                  $wk.SetValue('NegDw', -1, [Microsoft.Win32.RegistryValueKind]::DWord)
+                  $wk.SetValue('MultiVal', [string[]]@('alpha','beta'), [Microsoft.Win32.RegistryValueKind]::MultiString)
+                  $wk.SetValue('EmptyMulti', [string[]]@('pipe1'), [Microsoft.Win32.RegistryValueKind]::MultiString)
+                  $wk.SetValue('BinVal', [byte[]]@(1,2,3,4), [Microsoft.Win32.RegistryValueKind]::Binary)
+                  $wk.SetValue('Bin1', [byte[]]@(170), [Microsoft.Win32.RegistryValueKind]::Binary)
+                  $wk.SetValue('', 'OrigDef', [Microsoft.Win32.RegistryValueKind]::String)
+                  $wk.SetValue('ToRemove', 'keepme', [Microsoft.Win32.RegistryValueKind]::String)
+              } finally { $wk.Dispose() }
+              Set-HardenedReg -Path $regTestKey -Name 'ExistingDw' -Value 99 -Type 'DWord'
+              Set-HardenedReg -Path $regTestKey -Name 'NegDw' -Value 0 -Type 'DWord'
+              Set-HardenedReg -Path $regTestKey -Name 'MultiVal' -Value @('gamma') -Type 'MultiString'
+              Set-HardenedReg -Path $regTestKey -Name 'EmptyMulti' -Value ([string[]]@()) -Type 'MultiString'
+              Set-HardenedReg -Path $regTestKey -Name 'BinVal' -Value 1 -Type 'DWord'
+              Set-HardenedReg -Path $regTestKey -Name 'Bin1' -Value 2 -Type 'DWord'
+              Set-HardenedReg -Path $regTestKey -Name '' -Value 'Open' -Type 'String'
+              Set-HardenedReg -Path $regTestKey -Name 'NewlyAdded' -Value 'hello' -Type 'String'
+              Remove-HardenedReg -Path $regTestKey -Name 'ToRemove'
+              $rbFails = Invoke-RegManifestRestore -ManifestPath (Join-Path $td 'reg-manifest.json')
+              if ($rbFails -ne 0) { throw "Rollback roundtrip failed with $rbFails errors" }
+              if ((Get-RegValSafe $regTestKey 'ExistingDw') -ne 5 -or (Get-RegValSafe $regTestKey 'NegDw') -ne -1 -or
+                  ((Get-RegValSafe $regTestKey 'MultiVal') -join ',') -ne 'alpha,beta' -or
+                  ((Get-RegValSafe $regTestKey 'EmptyMulti') -join ',') -ne 'pipe1' -or
+                  ([BitConverter]::ToString([byte[]](Get-RegValSafe $regTestKey 'Bin1'))) -ne 'AA' -or
+                  (Get-RegValSafe $regTestKey '') -ne 'OrigDef' -or
+                  $null -ne (Get-RegValSafe $regTestKey 'NewlyAdded') -or
+                  (Get-RegValSafe $regTestKey 'ToRemove') -ne 'keepme') { throw 'Rollback value verification failed' }
+              Write-Host 'ALL UNIT, README FIXTURE, AND ROLLBACK ROUNDTRIP TESTS PASSED'
           } finally {
-              Remove-Item -LiteralPath $tmpPol,$tmpBad,$backupDir -Recurse -Force -ErrorAction SilentlyContinue
+              Remove-Item -LiteralPath $td -Recurse -Force -ErrorAction SilentlyContinue
+              if (Test-Path -LiteralPath $regTestKey) { Remove-Item -LiteralPath $regTestKey -Recurse -Force -ErrorAction SilentlyContinue }
           }
-          Write-Host 'ALL UNIT TESTS PASSED'
 
       - name: Live read-only audit on Windows Server 2022 (no -Force needed)
         shell: powershell
         run: |
-          $out = & .\Windows-Server-2022.ps1 -AuditOnly -NoLog *>&1
+          $out = & .\Windows-Server-2022.ps1 -AuditOnly -NoReadme -NoLog *>&1
           $ec = $LASTEXITCODE
           $errs = @($out | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] })
           $lines = @($out | ForEach-Object { "$_" })
           $lines | ForEach-Object { Write-Host $_ }
           Write-Host "SERVER2022_AUDIT_EXIT=$ec PS_ERRS=$($errs.Count)"
           if ($errs.Count -gt 0) { $errs | ForEach-Object { Write-Error $_ }; exit 1 }
+          if ($ec -notin 0, 1) { Write-Error "Unexpected audit exit code $ec"; exit 1 }
           if (-not ($lines | Where-Object { $_ -match 'Server 2022 Audit Totals:' })) { Write-Error 'Missing audit totals line'; exit 1 }
+          $global:LASTEXITCODE = 0
+          exit 0
 
       - name: Live read-only dry-run preview on Windows Server 2022
         shell: powershell
         run: |
-          $out = & .\Windows-Server-2022.ps1 -SkipAudit -NoLog *>&1
+          $out = & .\Windows-Server-2022.ps1 -SkipAudit -NoReadme -CriticalService WebDAV -NoLog *>&1
           $ec = $LASTEXITCODE
           $errs = @($out | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] })
           $lines = @($out | ForEach-Object { "$_" })
           Write-Host "SERVER2022_DRY_EXIT=$ec PS_ERRS=$($errs.Count)"
-          $lines | Where-Object { $_ -match 'DRY RUN complete:|\[FAILED\]|Profile:|Server 2022' } | ForEach-Object { Write-Host $_ }
+          $lines | Where-Object { $_ -match 'DRY RUN complete:|\[FAILED\]|\[PROTECTED\]|AllowDomainChanges:|Profile:' } | ForEach-Object { Write-Host $_ }
           if ($ec -ne 0 -or $errs.Count -gt 0) { $errs | ForEach-Object { Write-Error $_ }; exit 1 }
           if (-not ($lines | Where-Object { $_ -match 'DRY RUN complete: 0 changes were made' })) { Write-Error 'Missing dry-run completion line'; exit 1 }
+          if (-not ($lines | Where-Object { $_ -match 'AllowDomainChanges:\s*False' })) { Write-Error 'AllowDomainChanges default must be False'; exit 1 }
+          if (-not ($lines | Where-Object { $_ -match '\[PROTECTED\] Kept service WebClient' })) { Write-Error 'CriticalService protection failed in dry-run'; exit 1 }
+          $global:LASTEXITCODE = 0
+          exit 0

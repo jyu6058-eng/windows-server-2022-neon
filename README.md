@@ -1,17 +1,17 @@
-# Windows Server 2022 Defense (`Windows-Server-2022.ps1`)
+# Windows Server 2022 Defense (`Windows-Server-2022.ps1` v1.1.0)
 
-Single-file, zero-dependency **Windows Server 2022–only** security audit, real-environment hardening, and rollback script.
+Single-file, zero-dependency **Windows Server 2022-only** security audit, offline competition/deployment README parser, real-environment hardening, and fail-closed rollback script.
 
 - **Zero setup / no other downloads required:** runs directly on built-in Windows PowerShell 5.1 on a brand-new Windows Server 2022 host (Desktop Experience or Server Core; Domain Controller, Member Server, or Standalone Server).
-- **No Git, Python, PowerShell 7, Sysinternals, or external modules required** (uses `ActiveDirectory`, `GroupPolicy`, `DnsServer`, `DhcpServer`, `WebAdministration`, and `ServerManager` only when those built-in server roles are already installed).
-- **Server-only scope:** blocks accidental execution on Windows 10/11 workstations (`ProductType -eq 1`) unless `-Force` is explicitly passed, and omits all consumer/workstation items (no Store/Appx removal, no desktop browser/Office policies).
-- **Safe by default:** running with no flags executes a **read-only audit + dry-run preview** and makes **zero system changes**.
+- **100% offline at runtime:** zero network requests, zero `irm | iex`, zero remote fetches, and automatic rejection of UNC (`\\...`) and remote `http(s)://` `.url` shortcuts.
+- **Server-only scope:** blocks accidental execution on Windows 10/11 workstations (`ProductType -eq 1`) unless `-Force` is explicitly passed, and omits all consumer/workstation items.
+- **Safe by default:** default execution runs a **read-only audit + dry-run preview (0 changes)**; Active Directory / domain-wide mutations are **OFF by default** unless `-AllowDomainChanges` is explicitly passed; `-Apply` aborts before touching any setting if pre-change backup verification fails.
 
 ---
 
 ## Run on a Brand-New Windows Server 2022 Computer
 
-Open **Windows PowerShell** (regular for read-only audit/dry-run, or **Run as Administrator** for full audit / `-Apply` / `-Rollback`) and run:
+Open **Windows PowerShell** (regular for read-only audit/README parsing/dry-run, or **Run as Administrator** for full audit / `-Apply` / `-Rollback`) and run:
 
 ### 1. Download once (built-in PowerShell + TLS 1.2) and run Audit + Dry-Run Preview (0 changes)
 
@@ -21,52 +21,46 @@ Invoke-WebRequest -UseBasicParsing -Uri 'https://raw.githubusercontent.com/jyu60
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\Windows-Server-2022.ps1"
 ```
 
-*(Works identically on Server Core, Desktop Experience, and clean Server 2022 installs without `curl.exe` or Git. Uses file download + `-File` instead of `irm | iex` to avoid Defender AMSI fileless-cradle false positives.)*
-
 ### 2. Optional: verify SHA-256 before running
 
 ```powershell
 (Get-FileHash "$env:TEMP\Windows-Server-2022.ps1" -Algorithm SHA256).Hash
 ```
 
-Expected SHA-256 (`v1.0.0`):
+Expected SHA-256 (`v1.1.0`):
 
 ```text
-59DE5F7C9EDC9D33695407DE5D242DB72084D520950AEBA7A2512C38FA9CDE08
+285C4D91CF44900C562FFA891802AE27586AC48FB550FB582069169056557A73
 ```
 
 ### 3. Common Modes (after downloading to `$env:TEMP\Windows-Server-2022.ps1`)
 
 ```powershell
-# Read-only Server 2022 audit only (0 changes; exits 1 if FAIL findings exist, 0 if clean)
+# Parse a local competition/deployment README only (human summary or machine-readable JSON)
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\Windows-Server-2022.ps1" -ParseReadmeOnly -ReadmePath C:\Users\Administrator\Desktop\README.html
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\Windows-Server-2022.ps1" -ParseReadmeOnly -ReadmePath C:\Users\Administrator\Desktop\README.html -ReadmeJson
+
+# Read-only Server 2022 audit (auto-discovers local README unless -NoReadme is passed; 0 changes)
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\Windows-Server-2022.ps1" -AuditOnly
 
-# Apply safe real-environment Server 2022 baseline (Administrator required; creates ACL-locked backup first)
+# Apply safe local Windows Server 2022 baseline (README critical services are automatically protected)
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\Windows-Server-2022.ps1" -Apply
 
-# Strict hardening (verify legacy SMB/NTLM/TLS compatibility and critical workloads first)
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\Windows-Server-2022.ps1" -Apply -EnforceStrictAuth -EnforceTls12Plus -EnableExploitProtection -NetworkProtection Enabled
+# Apply local + explicit domain-wide DC hardening (only after staging and verifying backups)
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\Windows-Server-2022.ps1" -Apply -AllowDomainChanges -GpoScope DefaultPoliciesOnly -EnforceStrictAuth -EnforceTls12Plus
 
-# Roll back the most recent -Apply run (restores registry manifest, secpol, auditpol, firewall, and local GPO)
+# Roll back the most recent -Apply run (restores registry, services, secpol, auditpol, firewall, and local GPO)
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\Windows-Server-2022.ps1" -Rollback Latest
 ```
 
 ---
 
-## What Is Covered (Windows Server 2022 Only)
+## Offline README Discovery & Parsing
 
-### Read-Only Server Audit (`-AuditOnly` or default run)
-- **Server Roles & Risky Server Features:** `Get-WindowsFeature` inventory, `Windows-Defender` server feature state, and checks for `FS-SMB1`, `PowerShell-V2`, `Telnet-Client`, `TFTP-Client`, `Simple-TCPIP`, `SNMP-Service`, `Web-DAV-Publishing`, `Web-Basic-Auth`, `ADCS-Web-Enrollment` (ESC8), `NFS-Server`, `WINS`, `MSMQ`.
-- **Active Directory & Domain Controller Checks (auto-detected on DCs):** AS-REP roastable accounts, `PasswordNotRequired`, reversible encryption, DES-only Kerberos, unconstrained delegation, hidden `PrimaryGroupID`, `SIDHistory`, Kerberoastable admins, RBCD, `dsHeuristics` chars 7 & 16, `ms-DS-MachineAccountQuota`, Zerologon (`FullSecureChannelProtection`), `DsrmAdminLogonBehavior`, LDAP signing & channel binding, SID-based DCSync ACE audit, MS14-025 GPP `cpassword` scan (redacted), and **AD CS ESC1 / ESC2 / ESC3 / ESC4 / ESC6** checks.
-- **IIS & FTP:** directory browsing, detailed errors, site logging, `LocalSystem` app pools, Basic auth over plain HTTP, Write+Script handlers, suspicious `web.config` settings, native global modules, anonymous FTP, and FTP SSL enforcement.
-- **DNS & DHCP Servers:** open zone transfers, insecure dynamic updates, cache pollution protection, Global Query Block List, SIGRed (`TcpReceivePacketSize`), `ServerLevelPluginDll`, DHCP audit logging, and DNS Name Protection.
-- **Persistence & Host Integrity:** Sticky Keys / accessibility backdoors, IFEO debuggers, LSA/Security Packages/SSP, Tarrask hidden scheduled tasks, WMI event subscriptions, `netsh portproxy`, hidden services, `FailureCommand`, unquoted/LOLBin service paths, listening TCP endpoints, SMB shares (`SYSVOL`/`NETLOGON`), OpenSSH `sshd_config` + SID-based `administrators_authorized_keys` ACL audit, and local `Administrators` (`S-1-5-32-544`) membership.
-
-### Safe Real-Environment Hardening (`-Apply`)
-- **ACL-Locked Backups & Rollback:** saves `secpol-before.inf`, `auditpol-before.csv`, `firewall-before.wfw`, `local-Registry.pol`, `local-gpt.ini`, and `reg-manifest.json` (exact prior key existence, `RegistryValueKind`, and value) under `%ProgramData%\WindowsServer2022Defense\Backups\<timestamp>` restricted strictly to `SYSTEM` (`S-1-5-18`) and `Administrators` (`S-1-5-32-544`).
-- **Workload-Safe Privileges & Accounts:** surgically strips broad principals (`Everyone`, `Users`, `Authenticated Users`, `Guests`, `Anonymous`) from user rights while preserving SQL Server, IIS AppPool, JVM, and service SIDs (`SeLockMemoryPrivilege`, `SeManageVolumePrivilege`, etc.). Skips service/scheduled-task accounts when checking local user flags and never deletes accounts or resets passwords automatically.
-- **Remote Admin & DC Safeguards:** skips combining `LocalAccountTokenFilterPolicy = 0` + `FilterAdministratorToken = 1` on standalone workgroup servers by default; targets the PDC Emulator's `Default Domain Policy` with `Backup-GPO` first; leaves `DisableRestrictedAdmin` untouched unless explicitly set to `0` or `-BlockRestrictedAdmin` is passed; sets `AUOptions = 3` (download & notify) on servers by default to prevent unplanned reboots.
-- **Hostile-Image & Locale Safety:** pure 7-bit ASCII (zero PS 5.1 BOM/codepage issues), resolves all native tools from `%SystemRoot%\System32\`, uses SIDs and `auditpol` subcategory GUIDs instead of localized strings, uses `.NET` SHA-256 and fail-safe signature checks, and reconciles local `Registry.pol` (including `**del.` / `**delvals.`).
+- **Bounded local-only discovery:** automatically checks Desktop, Public Desktop, user Desktops, Documents, `C:\aeacus`, `C:\CyberPatriot`, and the script folder (max 32 files, 2 MiB file limit, skips symlinks/reparse points) for `.html`, `.htm`, `.txt`, `.md`, and local `file:///` `.url` shortcuts.
+- **Web-only `.url` and UNC rejection:** never launches shortcuts, never opens a browser, and never fetches remote URLs or UNC shares. If a web-only `https://...` `.url` shortcut is found, it fails closed (`README_ERROR` / `README_REMOTE_URL`) and tells the operator to save the page as local HTML in their browser (`Ctrl+S`) and re-run with `-ReadmePath <saved.html>`.
+- **Aligned team CLI & JSON contract:** supports `-ReadmePath`, `-NoReadme`, `-ParseReadmeOnly`, `-ReadmeJson`, `-ExportReadmeJson`, `-CriticalService`, and `-AllowDomainChanges`. Emits aligned status codes (`README_OK`, `README_PARTIAL`, `README_AMBIGUOUS`, `README_CONFLICT`, `README_MISSING`, `README_SKIPPED`, `README_ERROR`) and JSON keys (`Status`, `Path`, `Candidates`, `AuthorizedAdmins`, `AuthorizedUsers`, `CriticalServices`, `ServiceNames`, `FirewallKeywords`, `PasswordLinesRedacted`, `Notes`, `You`, `ProtectedFeatures`, `UnrecognizedServices`, `StatusFlags`, `SchemaVersion`).
+- **CyberPatriot / Real-World Traps Handled:** ignores umbrella `"Authorized Administrators and Users"` headings, strips parenthetical & multi-line comments (e.g., `carol (Hey...\n...)`) while preserving `(you)`, drops and counts `password:` lines without ever printing or logging secrets, flags possible renamed users (e.g., `mr.stevenson` <-> `stanley.stevenson`), protects scoring-engine accounts (`magistrate`, `aeacus`, `cyberpatriot`, `ccsclient`) and DC system accounts (`krbtgt`, RID `500-504`, computer accounts, gMSAs), fails closed on conflicting READMEs (`README_CONFLICT`), and never auto-deletes users or resets passwords.
 
 ---
 
@@ -74,31 +68,26 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\Windows-Serve
 
 | Parameter | Purpose |
 |---|---|
-| *(none)* | Full Server 2022 audit + dry-run preview (**0 changes**) |
-| `-AuditOnly` | Read-only audit only (**0 changes**) |
-| `-Apply` | Enforce Server 2022 baseline after creating an ACL-locked backup |
-| `-Rollback Latest` (or path) | Revert registry manifest, secpol, auditpol, firewall, and local GPO from backup |
+| *(none)* | Full Server 2022 audit (with local README check) + dry-run preview (**0 changes**) |
+| `-AuditOnly` | Read-only Server 2022 & README audit only (**0 changes**) |
+| `-ParseReadmeOnly` | Parse README only and exit (`-ReadmeJson` prints pure JSON to stdout) |
+| `-ReadmePath <path>` | Explicit local README path (`.html`, `.htm`, `.txt`, `.md`, or local `file:///` `.url`) |
+| `-NoReadme` | Disable automatic local README discovery (`README_SKIPPED`) |
+| `-CriticalService <names>` | Additional critical services/features to protect during `-Apply` |
+| `-ExportReadmeJson <path>` | Save parsed README JSON contract to a file |
+| `-Apply` | Enforce safe **local** Server 2022 baseline after verified ACL-locked backup |
+| `-AllowDomainChanges` | Explicit opt-in required before modifying Active Directory, Default Domain Policy, or `SYSVOL`/`NETLOGON` share permissions on a DC |
+| `-Rollback Latest` (or path) | Revert registry manifest, services, secpol, auditpol, firewall, and local GPO (exits non-zero if any restore step fails) |
 | `-Profile Auto\|MemberServer\|DomainController\|LabCyberPatriot` | Override automatic server role detection (default `Auto`) |
-| `-EnforceStrictAuth` | Enforce NTLMv2-only (`LmCompatibilityLevel=5`), required SMB server/client signing, and LDAP signing |
-| `-EnforceStrictWorkgroupUac` | Also apply `LocalAccountTokenFilterPolicy=0` + `FilterAdministratorToken=1` on standalone workgroup servers |
-| `-EnableSmbEncryption` | Require SMB3 encryption (add `-AllowUnencryptedSmbFallback` to avoid dropping legacy SMB2/Samba clients) |
-| `-EnforceTls12Plus` | Disable SSL 2.0/3.0, TLS 1.0/1.1, RC4/DES/3DES/MD5 and enable TLS 1.2/1.3 in SCHANNEL |
-| `-EnforceKerberosAesOnly` | Restrict Kerberos encryption types to AES128/AES256 only |
+| `-EnforceStrictAuth` / `-EnforceTls12Plus` / `-EnableSmbEncryption` | Opt-in strict NTLMv2/SMB/LDAP signing, SCHANNEL TLS 1.2/1.3, and SMB3 encryption (add `-AllowUnencryptedSmbFallback` if legacy SMB2 clients exist) |
+| `-GpoScope LocalOnly\|DefaultPoliciesOnly\|None` | Control local `Registry.pol` reconciliation and PDC Default Domain Policy updates (PDC edits also require `-AllowDomainChanges`) |
 | `-NetworkProtection AuditMode\|Enabled\|Skip` | Control Defender Network Protection mode (default `AuditMode`) |
-| `-EnableExploitProtection` | Enable system DEP, CFG, SEHOP, BottomUp, and HighEntropy ASLR |
-| `-BlockRestrictedAdmin` / `-AllowRestrictedAdmin` | Explicitly control `DisableRestrictedAdmin` (default leaves it untouched unless already `0`) |
-| `-DisableNetBios` | Disable NetBIOS over TCP/IP (auto-checks DC self-DNS before applying) |
-| `-AllowAutoRebootUpdates` | Switch server Windows Update policy from `AUOptions=3` to `4` |
-| `-EnableDefenderCloudSamples` | Allow Defender cloud sample submission (default is DLP-safe `NeverSend`) |
-| `-GpoScope LocalOnly\|DefaultPoliciesOnly\|None` | Control local `Registry.pol` reconciliation and PDC Default Domain Policy updates (default `LocalOnly`) |
-| `-KeepServices` / `-SkipFeatures` / `-SkipUserFlags` | Skip disabling risky services, uninstalling legacy features, or adjusting account flags |
-| `-SkipAudit` / `-Force` / `-NoLog` / `-RevealSecrets` | Skip audit before dry-run/apply, override workstation guard, disable report file, or unmask redacted audit secrets |
+| `-KeepServices` / `-SkipFeatures` / `-SkipUserFlags` / `-SkipAudit` / `-Force` / `-NoLog` | Fine-grained operational overrides |
 
 ---
 
 ## Pre-Apply Checklist
 
-Before running `-Apply` on a real server or competition image:
-1. Review the read-only `-AuditOnly` and dry-run preview output first.
-2. Confirm which server roles and services must stay online (RDP, WinRM, IIS, DNS, DHCP, AD DS, SMB, SQL).
+1. Run `-AuditOnly` and the default dry-run preview first, and inspect `README_ADMINS`, `README_USERS`, `README_SERVICES`, and any `README_CONFLICT`/`README_AMBIGUOUS`/`README_PARTIAL` warnings.
+2. Confirm critical server roles and services (`AD DS`, `DNS`, `DHCP`, `IIS`, `FTP`, `RDP`, `OpenSSH`, `SMB`, `SQL`, `WinRM`, `Spooler`) before running `-Apply`.
 3. Test `-Apply` and `-Rollback Latest` in a disposable Windows Server 2022 VM snapshot before deploying to production.

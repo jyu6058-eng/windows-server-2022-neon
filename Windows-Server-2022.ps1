@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Single-file, zero-dependency Windows Server 2022 Security Audit, Hardening & Rollback script.
+  Single-file, zero-dependency Windows Server 2022 Security Audit, README Parser, Hardening & Rollback script.
   Covers Domain Controllers, Member Servers, Standalone Servers, and Server Core using only
   built-in Windows PowerShell 5.1 - no Git, Python, PS7, Sysinternals, or extra downloads required.
 
@@ -8,13 +8,14 @@
   Built exclusively for Windows Server 2022 (stops on Windows 10/11 workstations unless -Force).
   Contains only Windows Server controls (AD DS, DNS, IIS, FTP, DHCP, OpenSSH, SMB, RDP, WinRM,
   Firewall, Defender, IE ESC, LSA/Kerberos/NTLM, SCHANNEL TLS 1.2/1.3, PrintNightmare, CIS Server
-  2022 auditing, persistence detection, and full ACL-locked rollback).
+  2022 auditing, persistence detection, offline README parsing, and fail-closed ACL-locked rollback).
 
   Modes:
-    Default (no flags) : Read-only Server 2022 audit scorecard + dry-run hardening preview (changes NOTHING).
-    -AuditOnly         : Read-only Server 2022 vulnerability, AD/IIS/DNS/DHCP & persistence audit (changes NOTHING).
-    -Apply             : Enforce safe real-environment Server 2022 hardening with ACL-locked backup & rollback manifest.
-    -Rollback Latest   : Restore prior state from the most recent backup (or pass an explicit backup folder path).
+    Default (no flags) : Read-only Server 2022 audit (with local README check) + dry-run preview (0 changes).
+    -AuditOnly         : Read-only Server 2022 vulnerability, README, AD/IIS/DNS/DHCP & persistence audit (0 changes).
+    -Apply             : Enforce safe local Server 2022 hardening with verified ACL-locked backup & incremental rollback manifests.
+                         Domain-wide Active Directory / GPO changes are OFF by default unless -AllowDomainChanges is passed.
+    -Rollback Latest   : Restore prior state (registry, services, secpol, auditpol, firewall, local GPO) from the latest backup.
 
 .EXAMPLE
   # Run on a brand-new Windows Server 2022 machine (no other downloads required):
@@ -24,16 +25,16 @@
   powershell.exe -NoProfile -ExecutionPolicy Bypass -File $p
 
 .EXAMPLE
-  # Read-only Server 2022 audit only
-  powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Windows-Server-2022.ps1 -AuditOnly
+  # Read-only Server 2022 audit with an explicit local competition/deployment README
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Windows-Server-2022.ps1 -AuditOnly -ReadmePath C:\Users\Administrator\Desktop\README.html
 
 .EXAMPLE
-  # Apply safe real-environment Windows Server 2022 baseline
+  # Apply safe local Windows Server 2022 baseline (README critical services automatically protected)
   powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Windows-Server-2022.ps1 -Apply
 
 .EXAMPLE
-  # Apply strict auth + TLS 1.2/1.3 + Exploit Protection + PDC Default Domain Policy (after staging)
-  powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Windows-Server-2022.ps1 -Apply -EnforceStrictAuth -EnforceTls12Plus -EnableExploitProtection -GpoScope DefaultPoliciesOnly
+  # Apply strict local + explicit domain-wide DC hardening (after staging)
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Windows-Server-2022.ps1 -Apply -AllowDomainChanges -GpoScope DefaultPoliciesOnly -EnforceStrictAuth -EnforceTls12Plus
 
 .EXAMPLE
   # Roll back the most recent run
@@ -55,6 +56,17 @@ param(
 
     # Allow running on a non-Server OS (Windows 10/11); normally blocked because this script is Server-2022-only
     [switch]$Force,
+
+    # Offline local README parsing (auto-discovers local README files unless -NoReadme is set)
+    [string]$ReadmePath,
+    [switch]$NoReadme,
+    [switch]$ParseReadmeOnly,
+    [switch]$ReadmeJson,
+    [string[]]$CriticalService = @(),
+    [string]$ExportReadmeJson,
+
+    # Explicit opt-in required before modifying any Active Directory or domain-wide GPO/share state on a DC
+    [switch]$AllowDomainChanges,
 
     # Opt-in high-impact / environment-dependent server controls
     [switch]$EnforceStrictAuth,
@@ -85,7 +97,7 @@ param(
 
 $ErrorActionPreference = 'Continue'
 $ProgressPreference    = 'SilentlyContinue'
-$ScriptVersion         = '1.0.0'
+$ScriptVersion         = '1.1.0'
 
 # ------------------------------------------------------------------ 0. PREFLIGHT & WINDOWS SERVER 2022 GATE
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
@@ -135,9 +147,11 @@ $isDC         = ($productType -eq 2) -or ($resolvedProfile -eq 'DomainController
 $isLab        = ($resolvedProfile -eq 'LabCyberPatriot')
 $strictAuthOn = [bool]$EnforceStrictAuth -or $isLab
 
-# Scoring-engine exemptions exist ONLY in LabCyberPatriot profile (never bypassed in real environments)
-$engineRx     = if ($isLab) { '(?i)\\(aeacus|CyberPatriot|CCS)\\|\\(phocus|CCSClient)\.exe|\\Scoring\\Magistrate\\|\\Magistrate(\.Windows|HUD)\.exe' } else { '$^' }
-$engineUserRx = if ($isLab) { '^(?i)(magistrate|aeacus|cyberpatriot|ccsclient)$' } else { '$^' }
+# Scoring-engine exemptions activate in LabCyberPatriot profile or when a competition README is loaded
+$script:ScoringPathRx = '(?i)\\(aeacus|CyberPatriot|CCS)\\|\\(phocus|CCSClient)\.exe|\\Scoring\\Magistrate\\|\\Magistrate(\.Windows|HUD)\.exe'
+$script:ScoringUserRx = '^(?i)(magistrate|aeacus|cyberpatriot|ccsclient)$'
+$engineRx     = if ($isLab) { $script:ScoringPathRx } else { '$^' }
+$engineUserRx = if ($isLab) { $script:ScoringUserRx } else { '$^' }
 
 $stamp      = Get-Date -Format 'yyyyMMdd-HHmmss'
 $baseDir    = Join-Path $env:ProgramData 'WindowsServer2022Defense'
@@ -145,14 +159,19 @@ $backupRoot = Join-Path $baseDir 'Backups'
 $reportRoot = Join-Path $baseDir 'Reports'
 $backupDir  = Join-Path $backupRoot $stamp
 
-$script:LogLines    = New-Object System.Collections.Generic.List[string]
-$script:LogFile     = $null
-$script:RegHistory  = New-Object System.Collections.Generic.List[object]
-$script:Desired     = @{}
-$script:Undesired   = @{}
-$script:ChangeCount = 0
-$script:FailCount   = 0
-$script:AuditStats  = @{ Pass = 0; Fail = 0; Warn = 0; Info = 0 }
+$script:LogLines          = New-Object System.Collections.Generic.List[string]
+$script:LogFile           = $null
+$script:RegHistory        = New-Object System.Collections.Generic.List[object]
+$script:ServiceHistory    = New-Object System.Collections.Generic.List[object]
+$script:AdHistory         = New-Object System.Collections.Generic.List[object]
+$script:Desired           = @{}
+$script:Undesired         = @{}
+$script:ChangeCount       = 0
+$script:FailCount         = 0
+$script:AuditStats        = @{ Pass = 0; Fail = 0; Warn = 0; Info = 0 }
+$script:ReadmeData        = $null
+$script:ProtectedServices = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+$script:ProtectedFeatures = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
 
 # ------------------------------------------------------------------ CORE HELPERS
 function Write-Log {
@@ -330,6 +349,98 @@ function Format-RegDisplay {
     return [string]$Value
 }
 
+function Save-JsonManifest {
+    param([string]$FileName, $Items)
+    if ($dryRun -or -not $backupDir -or -not (Test-Path -LiteralPath $backupDir)) { return }
+    $arr = New-Object System.Collections.ArrayList
+    if ($null -ne $Items) { foreach ($x in $Items) { [void]$arr.Add($x) } }
+    $json = if ($arr.Count -eq 0) { '[]' } else { ConvertTo-Json -InputObject $arr.ToArray() -Depth 5 }
+    $dest = Join-Path $backupDir $FileName
+    $tmp  = "$dest.tmp"
+    [IO.File]::WriteAllText($tmp, $json, (New-Object System.Text.UTF8Encoding($false)))
+    Move-Item -LiteralPath $tmp -Destination $dest -Force
+}
+
+function Invoke-RegManifestRestore {
+    param([string]$ManifestPath)
+    $fails = 0
+    if (-not (Test-Path -LiteralPath $ManifestPath)) { return 0 }
+    $rawJson = Get-Content -LiteralPath $ManifestPath -Raw
+    $items = if ($rawJson -and $rawJson.Trim()) { @($rawJson | ConvertFrom-Json | Where-Object { $null -ne $_ }) } else { @() }
+    [array]::Reverse($items)
+    foreach ($it in $items) {
+        try {
+            $dispName = if ($it.Name -eq '') { '(default)' } else { $it.Name }
+            if (-not $it.Existed) {
+                $wk = Open-RegKey -Path $it.Path -Writable $true -Create $false
+                if ($wk) { try { $wk.DeleteValue($it.Name, $false) } finally { $wk.Dispose() } }
+                Write-Host "  [RESTORED] removed $($it.Path)\$dispName" -ForegroundColor Green
+            } else {
+                $wk = Open-RegKey -Path $it.Path -Writable $true -Create $true
+                try {
+                    $kind = ConvertTo-RegKind $it.OldKind
+                    if ($it.OldKind -eq 'MultiString') {
+                        $sList = New-Object System.Collections.Generic.List[string]
+                        if ($null -ne $it.OldValue) { foreach ($item in @($it.OldValue)) { $sList.Add([string]$item) } }
+                        $wk.SetValue($it.Name, $sList.ToArray(), $kind)
+                    } elseif ($it.OldKind -eq 'Binary') {
+                        $bList = New-Object System.Collections.Generic.List[byte]
+                        if ($null -ne $it.OldValue) { foreach ($item in @($it.OldValue)) { $bList.Add([byte]$item) } }
+                        $wk.SetValue($it.Name, $bList.ToArray(), $kind)
+                    } elseif ($it.OldKind -eq 'DWord') {
+                        $wk.SetValue($it.Name, (ConvertTo-DWordInt32 $it.OldValue), $kind)
+                    } elseif ($it.OldKind -eq 'QWord') {
+                        $wk.SetValue($it.Name, [int64]$it.OldValue, $kind)
+                    } else {
+                        $wk.SetValue($it.Name, [string]$it.OldValue, $kind)
+                    }
+                } finally { $wk.Dispose() }
+                Write-Host "  [RESTORED] $($it.Path)\$dispName" -ForegroundColor Green
+            }
+        } catch {
+            $fails++
+            Write-Host "  [FAILED] $($it.Path)\$($it.Name): $($_.Exception.Message)" -ForegroundColor Red
+        }
+    }
+    return $fails
+}
+
+function Set-HardenedService {
+    param(
+        [Parameter(Mandatory)][string]$Name,
+        [Parameter(Mandatory)][ValidateSet('Disabled', 'Manual', 'Automatic')][string]$StartupType,
+        [switch]$Stop,
+        [string]$Label
+    )
+    $s = Get-Service -Name $Name -ErrorAction SilentlyContinue
+    if (-not $s) { return }
+    $desc = if ($Label) { "$Label ($Name)" } else { $Name }
+    if ($StartupType -eq 'Disabled' -and $script:ProtectedServices.Contains($Name)) {
+        Write-Log "  [PROTECTED] Kept service $desc (listed as critical in README / -CriticalService)" 'Cyan'
+        return
+    }
+    $needStartType = ([string]$s.StartType -ine $StartupType)
+    $needStop      = ($Stop -and [string]$s.Status -ine 'Stopped')
+    if (-not $needStartType -and -not $needStop) { return }
+    $actionText = if ($Stop) { "stop & set $desc -> $StartupType" } else { "set $desc startup $($s.StartType) -> $StartupType" }
+    if ($dryRun) { Write-Log "  [DRY-RUN] would $actionText" 'Yellow'; return }
+    $script:ServiceHistory.Add([pscustomobject]@{
+        Name         = $Name
+        OldStartType = [string]$s.StartType
+        OldStatus    = [string]$s.Status
+    })
+    Save-JsonManifest -FileName 'services-manifest.json' -Items $script:ServiceHistory
+    try {
+        if ($needStop) { Stop-Service -Name $Name -Force -ErrorAction SilentlyContinue }
+        if ($needStartType) { Set-Service -Name $Name -StartupType $StartupType -ErrorAction Stop }
+        $script:ChangeCount++
+        Write-Log "  [OK] $actionText" 'Green'
+    } catch {
+        $script:FailCount++
+        Write-Log "  [FAILED] $actionText - $($_.Exception.Message)" 'Red'
+    }
+}
+
 function Set-HardenedReg {
     param(
         [Parameter(Mandatory)][string]$Path,
@@ -371,17 +482,22 @@ function Set-HardenedReg {
         OldKind  = [string]$oldKind
         OldValue = $oldVal
     })
+    Save-JsonManifest -FileName 'reg-manifest.json' -Items $script:RegHistory
 
     $wKey = Open-RegKey -Path $Path -Writable $true -Create $true
     try {
         $kind = ConvertTo-RegKind $Type
-        $typedVal = switch ($Type) {
-            'DWord'       { ConvertTo-DWordInt32 $Value }
-            'QWord'       { [int64]$Value }
-            'MultiString' { [string[]]@($Value | ForEach-Object { [string]$_ }) }
-            default       { [string]$Value }
+        if ($Type -eq 'DWord') {
+            $wKey.SetValue($Name, (ConvertTo-DWordInt32 $Value), $kind)
+        } elseif ($Type -eq 'QWord') {
+            $wKey.SetValue($Name, [int64]$Value, $kind)
+        } elseif ($Type -eq 'MultiString') {
+            $sList = New-Object System.Collections.Generic.List[string]
+            if ($null -ne $Value) { foreach ($item in @($Value)) { $sList.Add([string]$item) } }
+            $wKey.SetValue($Name, $sList.ToArray(), $kind)
+        } else {
+            $wKey.SetValue($Name, [string]$Value, $kind)
         }
-        $wKey.SetValue($Name, $typedVal, $kind)
     } finally { $wKey.Dispose() }
     $script:ChangeCount++
     Write-Log "  [SET] $msg" 'Green'
@@ -417,6 +533,7 @@ function Remove-HardenedReg {
             OldKind  = [string]$oldKind
             OldValue = $oldVal
         })
+        Save-JsonManifest -FileName 'reg-manifest.json' -Items $script:RegHistory
     }
 
     $wKey = Open-RegKey -Path $Path -Writable $true -Create $false
@@ -585,12 +702,639 @@ function Get-IisVal {
     return $Obj
 }
 
+# ------------------------------------------------------------------ OFFLINE README DISCOVERY & PARSING ENGINE
+function Convert-HtmlToPlainText {
+    param([string]$RawText)
+    if ($null -eq $RawText) { return '' }
+    $t = $RawText
+    $t = [regex]::Replace($t, '(?is)<script\b[^>]*>.*?</script>', "`n")
+    $t = [regex]::Replace($t, '(?is)<style\b[^>]*>.*?</style>', "`n")
+    $t = [regex]::Replace($t, '(?s)<!--.*?-->', '')
+    $t = [regex]::Replace($t, '(?i)<br\s*/?>', "`n")
+    $t = [regex]::Replace($t, '(?i)</(?:p|div|li|tr|h[1-6]|pre|blockquote|section|article|header|footer|dd|dt)>', "`n")
+    $t = [regex]::Replace($t, '(?i)</(?:td|th)>', "`t")
+    $t = [regex]::Replace($t, '(?i)<(?:li|tr|p|div|h[1-6])\b[^>]*>', "`n")
+    $t = [regex]::Replace($t, '<[^>]+>', '')
+    $t = [System.Net.WebUtility]::HtmlDecode($t)
+    $t = $t -replace [char]0x00A0, ' '
+    $t = $t -replace "`r`n", "`n" -replace "`r", "`n"
+    return $t
+}
+
+function Resolve-LocalUrlShortcut {
+    param([string]$UrlFilePath)
+    try {
+        $fi = Get-Item -LiteralPath $UrlFilePath -Force -ErrorAction Stop
+        if ($fi.Attributes -band [IO.FileAttributes]::ReparsePoint) { return [pscustomobject]@{ Kind = 'Skipped'; Target = $null; Reason = 'ReparsePoint' } }
+        if ($fi.Length -gt 65536) { return [pscustomobject]@{ Kind = 'Skipped'; Target = $null; Reason = 'TooLarge' } }
+        $raw = [IO.File]::ReadAllText($UrlFilePath)
+        if ($raw -match '(?im)^\s*URL\s*=\s*(.+?)\s*$') {
+            $u = $Matches[1].Trim().Trim('"')
+            if ($u -match '^\\\\' -or $u -match '^file://[^/]') {
+                return [pscustomobject]@{ Kind = 'RemoteUnc'; Target = $u; Reason = 'UncRejected' }
+            }
+            if ($u -match '^file:///(.+)$') {
+                $local = [Uri]::UnescapeDataString($Matches[1]).Replace('/', '\')
+                if ($local -match '^\\\\') { return [pscustomobject]@{ Kind = 'RemoteUnc'; Target = $local; Reason = 'UncRejected' } }
+                if ((Test-Path -LiteralPath $local) -and -not ((Get-Item -LiteralPath $local -Force -ErrorAction SilentlyContinue).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                    return [pscustomobject]@{ Kind = 'LocalFile'; Target = $local; Reason = $null }
+                }
+                return [pscustomobject]@{ Kind = 'BrokenLocal'; Target = $local; Reason = 'TargetNotFound' }
+            }
+            if ($u -match '^https?://') {
+                return [pscustomobject]@{ Kind = 'RemoteUrl'; Target = $u; Reason = 'OfflineOnly' }
+            }
+            if ($u -match '^[A-Za-z]:\\') {
+                if ((Test-Path -LiteralPath $u) -and -not ((Get-Item -LiteralPath $u -Force -ErrorAction SilentlyContinue).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                    return [pscustomobject]@{ Kind = 'LocalFile'; Target = $u; Reason = $null }
+                }
+                return [pscustomobject]@{ Kind = 'BrokenLocal'; Target = $u; Reason = 'TargetNotFound' }
+            }
+        }
+    } catch {}
+    return [pscustomobject]@{ Kind = 'Invalid'; Target = $null; Reason = 'NoUrlField' }
+}
+
+function Map-CriticalServiceName {
+    param([string]$Label)
+    $clean = ([string]$Label).Trim()
+    if (-not $clean) { return [pscustomobject]@{ Matched = $false; Services = @(); Features = @(); FirewallKeywords = @() } }
+    $svcs  = New-Object System.Collections.Generic.List[string]
+    $feats = New-Object System.Collections.Generic.List[string]
+    $fws   = New-Object System.Collections.Generic.List[string]
+    $matched = $false
+
+    $map = @(
+        @{ Rx = '(?i)\b(iis|world\s+wide\s+web|w3svc|web\s+server|http|https|apache|nginx)\b'; Services = @('W3SVC', 'WAS'); Features = @('Web-Server'); Fw = @('http', 'https', 'iis') }
+        @{ Rx = '(?i)\b(ftp|ftps|ftpsvc|filezilla)\b'; Services = @('FTPSVC'); Features = @('Web-Ftp-Server'); Fw = @('ftp') }
+        @{ Rx = '(?i)\b(active\s+directory|ad\s*ds|domain\s+controller|ntds|kerberos|ldap)\b'; Services = @('NTDS', 'ADWS', 'Kdc', 'Netlogon', 'DFSR', 'DNS'); Features = @('AD-Domain-Services'); Fw = @('ad', 'ldap', 'kerberos', 'dns') }
+        @{ Rx = '(?i)\b(ad\s*cs|certificate\s+services|certsvc)\b'; Services = @('CertSvc'); Features = @('AD-Certificate'); Fw = @('adcs') }
+        @{ Rx = '(?i)\b(dns|domain\s+name\s+system)\b'; Services = @('DNS'); Features = @('DNS'); Fw = @('dns') }
+        @{ Rx = '(?i)\b(dhcp|dhcpserver)\b'; Services = @('DHCPServer'); Features = @('DHCP'); Fw = @('dhcp') }
+        @{ Rx = '(?i)\b(rdp|remote\s+desktop|terminal\s+services|termservice)\b'; Services = @('TermService', 'SessionEnv', 'UmRdpService'); Features = @(); Fw = @('rdp') }
+        @{ Rx = '(?i)\b(openssh|ssh|sshd|sftp)\b'; Services = @('sshd'); Features = @(); Fw = @('ssh') }
+        @{ Rx = '(?i)\b(smb|file\s+sharing|file\s+server|lanmanserver|samba|cifs)\b'; Services = @('LanmanServer', 'LanmanWorkstation'); Features = @(); Fw = @('smb') }
+        @{ Rx = '(?i)\b(winrm|powershell\s+remoting|ws-man)\b'; Services = @('WinRM'); Features = @(); Fw = @('winrm') }
+        @{ Rx = '(?i)\b(print\s+spooler|print\s+server|printing|spooler)\b'; Services = @('Spooler'); Features = @(); Fw = @('print') }
+        @{ Rx = '(?i)\b(sql\s+server|mssql|mssqlserver|mysql|mariadb|postgres)\b'; Services = @('MSSQLSERVER', 'SQLSERVERAGENT'); Features = @(); Fw = @('sql') }
+        @{ Rx = '(?i)\b(snmp)\b'; Services = @('SNMP'); Features = @('SNMP-Service'); Fw = @('snmp') }
+        @{ Rx = '(?i)\b(webdav|webclient)\b'; Services = @('WebClient', 'W3SVC'); Features = @('Web-DAV-Publishing'); Fw = @('http', 'https') }
+        @{ Rx = '(?i)\b(telnet)\b'; Services = @('TlntSvr'); Features = @('Telnet-Client'); Fw = @('telnet') }
+        @{ Rx = '(?i)\b(tftp)\b'; Services = @(); Features = @('TFTP-Client'); Fw = @('tftp') }
+        @{ Rx = '(?i)\b(simple\s+tcp/ip|simptcp)\b'; Services = @('simptcp'); Features = @('Simple-TCPIP'); Fw = @() }
+        @{ Rx = '(?i)\b(smtp|mail\s+server|smtpsvc)\b'; Services = @('SMTPSVC'); Features = @('SMTP-Server'); Fw = @('smtp') }
+        @{ Rx = '(?i)\b(remote\s+registry|remoteregistry)\b'; Services = @('RemoteRegistry'); Features = @(); Fw = @() }
+        @{ Rx = '(?i)\b(windows\s+update|wuauserv)\b'; Services = @('wuauserv', 'UsoSvc', 'BITS'); Features = @(); Fw = @() }
+    )
+    foreach ($entry in $map) {
+        if ($clean -match $entry.Rx) {
+            $matched = $true
+            foreach ($s in $entry.Services) { if (-not $svcs.Contains($s)) { $svcs.Add($s) } }
+            foreach ($f in $entry.Features) { if (-not $feats.Contains($f)) { $feats.Add($f) } }
+            foreach ($k in $entry.Fw)       { if (-not $fws.Contains($k))   { $fws.Add($k) } }
+        }
+    }
+    return [pscustomobject]@{
+        Matched          = $matched
+        Services         = @($svcs)
+        Features         = @($feats)
+        FirewallKeywords = @($fws)
+    }
+}
+
+function Resolve-ReadmePrimaryStatus {
+    param([string[]]$Flags)
+    $f = @($Flags)
+    if ($f -contains 'README_ERROR' -or $f -contains 'README_FORMAT' -or $f -contains 'README_REMOTE_URL') { return 'README_ERROR' }
+    if ($f -contains 'README_SKIPPED')   { return 'README_SKIPPED' }
+    if ($f -contains 'README_MISSING')   { return 'README_MISSING' }
+    if ($f -contains 'README_CONFLICT')  { return 'README_CONFLICT' }
+    if ($f -contains 'README_AMBIGUOUS') { return 'README_AMBIGUOUS' }
+    if ($f -contains 'README_PARTIAL' -or $f -contains 'README_SECTION') { return 'README_PARTIAL' }
+    return 'README_OK'
+}
+
+function ConvertTo-ReadmeContractObject {
+    param($ReadmeObj)
+    if (-not $ReadmeObj) { return $null }
+    $st = if ($ReadmeObj.PSObject.Properties['status'] -and $ReadmeObj.status) { $ReadmeObj.status } else { Resolve-ReadmePrimaryStatus -Flags $ReadmeObj.statusFlags }
+    $cands = if ($ReadmeObj.PSObject.Properties['candidates'] -and $null -ne $ReadmeObj.candidates) { @($ReadmeObj.candidates) } elseif ($ReadmeObj.source) { @($ReadmeObj.source) } else { @() }
+    return [ordered]@{
+        Status                = $st
+        Path                  = $ReadmeObj.source
+        Candidates            = $cands
+        AuthorizedAdmins      = @($ReadmeObj.admins)
+        AuthorizedUsers       = @($ReadmeObj.users)
+        CriticalServices      = @($ReadmeObj.criticalServices)
+        ServiceNames          = @($ReadmeObj.mappedServices)
+        ProtectedFeatures     = @($ReadmeObj.protectedFeatures)
+        UnrecognizedServices  = @($ReadmeObj.unrecognizedServices)
+        FirewallKeywords      = @($ReadmeObj.firewallKeywords)
+        PasswordLinesRedacted = [int]$ReadmeObj.passwordLinesRedacted
+        Notes                 = @($ReadmeObj.warnings)
+        You                   = $ReadmeObj.you
+        StatusFlags           = @($ReadmeObj.statusFlags)
+        SchemaVersion         = 1
+    }
+}
+
+function Import-ScenarioReadme {
+    param(
+        [Parameter(Mandatory)][string]$Content,
+        [string]$SourcePath = '(memory)',
+        [switch]$IsHtml
+    )
+    $text = if ($IsHtml -or $SourcePath -match '\.(?i)html?$' -or $Content -match '(?i)<(html|body|pre|div|p|ul|ol|li|h[1-6]|table)\b') {
+        Convert-HtmlToPlainText -RawText $Content
+    } else {
+        ($Content -replace "`r`n", "`n" -replace "`r", "`n")
+    }
+
+    # Tag (you) before stripping parenthetical comments (including multi-line comments like "carol (Hey...\n...)")
+    $text = [regex]::Replace($text, '(?i)\(\s*you\s*\)', ' __YOU_MARKER__ ')
+    $text = [regex]::Replace($text, '\([^()]*\)', '')
+    $text = [regex]::Replace($text, '\([^()]*\)', '')
+    # Handle any unclosed multi-line comment starting with "(" on a user line up to a closing ")" later
+    $text = [regex]::Replace($text, '(?s)\([^)]*\)', '')
+
+    $admins       = New-Object System.Collections.Generic.List[string]
+    $users        = New-Object System.Collections.Generic.List[string]
+    $critServices = New-Object System.Collections.Generic.List[string]
+    $mappedSvcs   = New-Object System.Collections.Generic.List[string]
+    $protFeats    = New-Object System.Collections.Generic.List[string]
+    $fwKeywords   = New-Object System.Collections.Generic.List[string]
+    $unrecSvcs    = New-Object System.Collections.Generic.List[string]
+    $flags        = New-Object System.Collections.Generic.List[string]
+    $warnings     = New-Object System.Collections.Generic.List[string]
+    $youUser      = $null
+    $pwdRedacted  = 0
+
+    $seenAdminSec   = $false; $emptyAdminSec = $false
+    $seenUserSec    = $false; $emptyUserSec  = $false
+    $seenSvcSec     = $false; $emptySvcSec   = $false
+    $hasAuthText    = ($text -match '(?i)\bauthorized\b')
+
+    $addUnique = {
+        param($list, [string]$val)
+        foreach ($existing in $list) { if ($existing -ieq $val) { return } }
+        $list.Add($val)
+    }
+
+    $section = ''
+    foreach ($rawLine in ($text -split "`n")) {
+        $line = $rawLine.Trim()
+        if (-not $line) { continue }
+        # Strip leading markdown heading markers / list bullets
+        $hdrLine = ($line -replace '^[#>\-\*\u2022]+\s*', '').Trim()
+        if (-not $hdrLine) { continue }
+
+        # Password lines are ALWAYS dropped before any processing or logging
+        if ($hdrLine -match '(?i)^(password|pass|pwd|passphrase)\s*[:=]') { $pwdRedacted++; continue }
+
+        # Umbrella section title "Authorized Administrators and Users" is NOT a list header or username
+        if ($hdrLine -match '(?i)^authorized\s+administrators?\s+(and|&)\s+(standard\s+)?users?\s*:?$') { $section = ''; continue }
+
+        # Section headers
+        if ($hdrLine -match '(?i)^(authorized\s+)?(domain\s+|local\s+)?admin(istrator)?s?\s*:?$') { $section = 'admins'; $seenAdminSec = $true; continue }
+        if ($hdrLine -match '(?i)^(authorized\s+)?(standard\s+|regular\s+|domain\s+|local\s+)?users?\s*:?$') { $section = 'users'; $seenUserSec = $true; continue }
+        if ($hdrLine -match '(?i)^(critical|required|essential|scored)\s+services?\s*:?$') { $section = 'services'; $seenSvcSec = $true; continue }
+        if ($hdrLine -match '(?i)^(forensic|scenario|competition|scoring|guidelines|prohibited|software|notes?|readme|overview|instructions?|background|rules?|security\s+policy|tasks?)\b.*:?$') { $section = ''; continue }
+
+        if (-not $section) { continue }
+
+        # Handle "None" / "N/A" inside a section
+        if ($hdrLine -match '(?i)^(none|n/a|none\s+listed|no\s+critical\s+services)\.?$') {
+            if ($section -eq 'admins')   { $emptyAdminSec = $true }
+            if ($section -eq 'users')    { $emptyUserSec  = $true }
+            if ($section -eq 'services') { $emptySvcSec   = $true }
+            continue
+        }
+
+        if ($section -eq 'admins' -or $section -eq 'users') {
+            $itemLine = ($line -replace '^[\-\*\+]\s+', '' -replace '^\d+[\.\)]\s+', '').Trim()
+            # Drop any inline password fragment
+            if ($itemLine -match '(?i)\b(password|pass|pwd)\s*[:=]') {
+                $pwdRedacted++
+                $itemLine = [regex]::Replace($itemLine, '(?i)\b(password|pass|pwd)\s*[:=].*$', '').Trim()
+            }
+            $isYou = ($itemLine -match '__YOU_MARKER__')
+            $itemLine = ($itemLine -replace '__YOU_MARKER__', '').Trim()
+            # Drop leftover unclosed parenthetical fragment
+            $itemLine = [regex]::Replace($itemLine, '\(.*$', '').Trim()
+            if (-not $itemLine) { continue }
+            # Support login-first tables (tab separated)
+            $firstCol = ($itemLine -split "`t")[0].Trim()
+            if (-not $firstCol) { continue }
+            # Reject obvious prose or header lines inside user lists
+            if ($firstCol -match '^(?i)(username|user\s*name|account|login|logon\s*name|name|role)$') { continue }
+            if ($firstCol -match '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$') {
+                if ($isYou) { $youUser = $firstCol }
+                if ($section -eq 'admins') { & $addUnique $admins $firstCol }
+                else { & $addUnique $users $firstCol }
+            } else {
+                & $addUnique $flags 'README_AMBIGUOUS'
+                & $addUnique $warnings "Ambiguous entry in $section section (verify manually): '$firstCol'"
+            }
+        } elseif ($section -eq 'services') {
+            $svcLine = ($line -replace '^[\-\*\+]\s+', '' -replace '^\d+[\.\)]\s+', '' -replace '__YOU_MARKER__', '').Trim()
+            if (-not $svcLine -or $svcLine -match '^(?i)(service|service\s*name|description)$') { continue }
+            & $addUnique $critServices $svcLine
+            $m = Map-CriticalServiceName -Label $svcLine
+            if ($m.Matched) {
+                foreach ($ms in $m.Services)         { & $addUnique $mappedSvcs $ms }
+                foreach ($mf in $m.Features)         { & $addUnique $protFeats  $mf }
+                foreach ($fk in $m.FirewallKeywords) { & $addUnique $fwKeywords $fk }
+            } else {
+                & $addUnique $unrecSvcs $svcLine
+                & $addUnique $flags 'README_PARTIAL'
+                & $addUnique $warnings "Unrecognized critical service '$svcLine' - verify manually before stopping services"
+            }
+        }
+    }
+
+    # Check admin/user overlap
+    foreach ($a in $admins) {
+        foreach ($u in $users) {
+            if ($a -ieq $u) {
+                & $addUnique $flags 'README_AMBIGUOUS'
+                & $addUnique $warnings "User '$a' appears in both Authorized Administrators and Authorized Users - treating as Admin for review"
+            }
+        }
+    }
+
+    if (-not $seenAdminSec) { & $addUnique $flags 'README_SECTION'; & $addUnique $warnings 'Authorized Administrators section not found in README' }
+    if (-not $seenUserSec)  { & $addUnique $flags 'README_SECTION'; & $addUnique $warnings 'Authorized Users section not found in README' }
+    if (-not $seenSvcSec)   { & $addUnique $flags 'README_SECTION'; & $addUnique $warnings 'Critical Services: none found in README (verify scenario text manually)' }
+
+    $primaryStatus = Resolve-ReadmePrimaryStatus -Flags @($flags)
+    return [pscustomobject]@{
+        schemaVersion         = 1
+        status                = $primaryStatus
+        source                = $SourcePath
+        candidates            = @($SourcePath)
+        you                   = $youUser
+        admins                = @($admins)
+        users                 = @($users)
+        criticalServices      = @($critServices)
+        mappedServices        = @($mappedSvcs)
+        protectedFeatures     = @($protFeats)
+        firewallKeywords      = @($fwKeywords)
+        unrecognizedServices  = @($unrecSvcs)
+        passwordLinesRedacted = $pwdRedacted
+        statusFlags           = @($flags)
+        warnings              = @($warnings)
+        explicitEmptyAdmins   = $emptyAdminSec
+        explicitEmptyUsers    = $emptyUserSec
+        explicitEmptyServices = $emptySvcSec
+        hasAuthorizedText     = $hasAuthText
+        conflictCategories    = @()
+        remoteUrls            = @()
+    }
+}
+
+function Find-ScenarioReadme {
+    param(
+        [string]$ExplicitPath,
+        [switch]$DisableAutoDiscovery,
+        [string[]]$SearchRoots
+    )
+    $maxFiles = 32
+    $maxBytes = 2097152
+    $remoteUrls = New-Object System.Collections.Generic.List[string]
+    $candidateFiles = New-Object System.Collections.Generic.List[string]
+    $seenPaths = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+
+    $addFileCandidate = {
+        param([string]$fp)
+        if (-not $fp -or $candidateFiles.Count -ge $maxFiles) { return }
+        if (-not (Test-Path -LiteralPath $fp -PathType Leaf)) { return }
+        $fi = Get-Item -LiteralPath $fp -Force -ErrorAction SilentlyContinue
+        if (-not $fi -or ($fi.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return }
+        $full = $fi.FullName
+        if ($full -match '\.(?i)url$') {
+            $res = Resolve-LocalUrlShortcut -UrlFilePath $full
+            if ($res.Kind -eq 'LocalFile' -and $res.Target) {
+                $tfi = Get-Item -LiteralPath $res.Target -Force -ErrorAction SilentlyContinue
+                if ($tfi -and -not ($tfi.Attributes -band [IO.FileAttributes]::ReparsePoint) -and $tfi.Length -le $maxBytes) {
+                    if ($seenPaths.Add($tfi.FullName)) { $candidateFiles.Add($tfi.FullName) }
+                }
+            } elseif ($res.Kind -eq 'RemoteUrl' -and $res.Target) {
+                if (-not $remoteUrls.Contains($res.Target)) { $remoteUrls.Add($res.Target) }
+            }
+            return
+        }
+        if ($full -notmatch '\.(?i)(html?|txt|md)$') { return }
+        if ($fi.Length -le 0 -or $fi.Length -gt $maxBytes) { return }
+        if ($seenPaths.Add($full)) { $candidateFiles.Add($full) }
+    }
+
+    if ($DisableAutoDiscovery -and -not $ExplicitPath) {
+        return [pscustomobject]@{
+            schemaVersion = 1; status = 'README_SKIPPED'; source = $null; candidates = @(); you = $null; admins = @(); users = @()
+            criticalServices = @(); mappedServices = @(); protectedFeatures = @(); firewallKeywords = @(); unrecognizedServices = @()
+            passwordLinesRedacted = 0; statusFlags = @('README_SKIPPED'); warnings = @('README auto-discovery disabled (-NoReadme)')
+            conflictCategories = @(); remoteUrls = @(); explicitEmptyAdmins = $false; explicitEmptyUsers = $false; explicitEmptyServices = $false; hasAuthorizedText = $false
+        }
+    }
+
+    if ($ExplicitPath) {
+        if ($ExplicitPath -match '^\\\\' -or $ExplicitPath -match '^https?://') {
+            return [pscustomobject]@{
+                schemaVersion = 1; status = 'README_ERROR'; source = $ExplicitPath; candidates = @(); you = $null; admins = @(); users = @()
+                criticalServices = @(); mappedServices = @(); protectedFeatures = @(); firewallKeywords = @(); unrecognizedServices = @()
+                passwordLinesRedacted = 0; statusFlags = @('README_ERROR'); warnings = @("Remote or UNC paths are rejected for offline safety: $ExplicitPath")
+                conflictCategories = @(); remoteUrls = @(); explicitEmptyAdmins = $false; explicitEmptyUsers = $false; explicitEmptyServices = $false; hasAuthorizedText = $false
+            }
+        }
+        if (-not (Test-Path -LiteralPath $ExplicitPath -PathType Leaf)) {
+            return [pscustomobject]@{
+                schemaVersion = 1; status = 'README_MISSING'; source = $ExplicitPath; candidates = @(); you = $null; admins = @(); users = @()
+                criticalServices = @(); mappedServices = @(); protectedFeatures = @(); firewallKeywords = @(); unrecognizedServices = @()
+                passwordLinesRedacted = 0; statusFlags = @('README_MISSING'); warnings = @("Specified -ReadmePath not found: $ExplicitPath")
+                conflictCategories = @(); remoteUrls = @(); explicitEmptyAdmins = $false; explicitEmptyUsers = $false; explicitEmptyServices = $false; hasAuthorizedText = $false
+            }
+        }
+        & $addFileCandidate $ExplicitPath
+    } else {
+        $roots = if ($SearchRoots -and $SearchRoots.Count -gt 0) {
+            $SearchRoots
+        } else {
+            $rList = New-Object System.Collections.Generic.List[string]
+            foreach ($d in @(
+                [Environment]::GetFolderPath('Desktop'),
+                'C:\Users\Public\Desktop',
+                [Environment]::GetFolderPath('MyDocuments'),
+                'C:\aeacus',
+                'C:\CyberPatriot',
+                $PSScriptRoot
+            )) { if ($d -and (Test-Path -LiteralPath $d -PathType Container)) { $rList.Add($d) } }
+            foreach ($uDir in @(Get-ChildItem 'C:\Users' -Directory -ErrorAction SilentlyContinue | Select-Object -First 40)) {
+                $ud = Join-Path $uDir.FullName 'Desktop'
+                if (Test-Path -LiteralPath $ud -PathType Container) { $rList.Add($ud) }
+            }
+            @($rList | Select-Object -Unique)
+        }
+        foreach ($rt in $roots) {
+            if ($candidateFiles.Count -ge $maxFiles) { break }
+            $isScoringDir = ($rt -match '(?i)\\(aeacus|CyberPatriot)$')
+            foreach ($f in @(Get-ChildItem -LiteralPath $rt -File -ErrorAction SilentlyContinue | Select-Object -First 64)) {
+                if ($candidateFiles.Count -ge $maxFiles) { break }
+                if ($f.Name -match '(?i)read[\s._-]*me.*\.(html?|txt|md|url)$' -or ($isScoringDir -and $f.Name -match '(?i)\.(html?|txt|url)$')) {
+                    & $addFileCandidate $f.FullName
+                }
+            }
+        }
+    }
+
+    $parsedList = New-Object System.Collections.Generic.List[object]
+    foreach ($cf in $candidateFiles) {
+        try {
+            $rawTxt = [IO.File]::ReadAllText($cf, [Text.Encoding]::UTF8)
+            $pr = Import-ScenarioReadme -Content $rawTxt -SourcePath $cf
+            if ($ExplicitPath -or $pr.hasAuthorizedText -or $pr.admins.Count -gt 0 -or $pr.users.Count -gt 0 -or $pr.criticalServices.Count -gt 0) {
+                $parsedList.Add($pr)
+            }
+        } catch {}
+    }
+
+    if ($parsedList.Count -eq 0) {
+        $fl = New-Object System.Collections.Generic.List[string]
+        $wn = New-Object System.Collections.Generic.List[string]
+        if ($remoteUrls.Count -gt 0) {
+            $fl.Add('README_REMOTE_URL')
+            $wn.Add("Found web-only README shortcut ($($remoteUrls -join ', ')). This script stays strictly offline: open the link in a browser, save the page locally as HTML (Ctrl+S), and re-run with -ReadmePath <saved.html>.")
+        } elseif ($ExplicitPath) {
+            $fl.Add('README_ERROR')
+            $fl.Add('README_FORMAT')
+            $wn.Add("File at -ReadmePath could not be parsed as a supported local text/HTML README (or exceeded 2 MiB / was a symlink): $ExplicitPath")
+        } else {
+            $fl.Add('README_MISSING')
+            $wn.Add('No local competition/deployment README found; continuing with standard Windows Server 2022 checks.')
+        }
+        $pSt = Resolve-ReadmePrimaryStatus -Flags @($fl)
+        return [pscustomobject]@{
+            schemaVersion = 1; status = $pSt; source = $ExplicitPath; candidates = @($candidateFiles); you = $null; admins = @(); users = @()
+            criticalServices = @(); mappedServices = @(); protectedFeatures = @(); firewallKeywords = @(); unrecognizedServices = @()
+            passwordLinesRedacted = 0; statusFlags = @($fl); warnings = @($wn)
+            conflictCategories = @(); remoteUrls = @($remoteUrls); explicitEmptyAdmins = $false; explicitEmptyUsers = $false; explicitEmptyServices = $false; hasAuthorizedText = $false
+        }
+    }
+
+    if ($parsedList.Count -eq 1) {
+        $one = $parsedList[0]
+        $one.remoteUrls = @($remoteUrls)
+        $one.candidates = @($candidateFiles)
+        return $one
+    }
+
+    # Multiple valid README candidates: check agreement per category and fail closed on conflicts
+    $normSet = { param($arr) (@($arr | ForEach-Object { $_.ToLowerInvariant() } | Sort-Object -Unique) -join '|') }
+    $base = $parsedList[0]
+    $conflicts = New-Object System.Collections.Generic.List[string]
+    $allSources = @($parsedList | ForEach-Object { $_.source })
+    $admSigs = @($parsedList | ForEach-Object { & $normSet $_.admins } | Select-Object -Unique)
+    $usrSigs = @($parsedList | ForEach-Object { & $normSet $_.users } | Select-Object -Unique)
+    $svcSigs = @($parsedList | ForEach-Object { & $normSet $_.criticalServices } | Select-Object -Unique)
+    if ($admSigs.Count -gt 1) { $conflicts.Add('admins') }
+    if ($usrSigs.Count -gt 1) { $conflicts.Add('users') }
+    if ($svcSigs.Count -gt 1) { $conflicts.Add('services') }
+
+    $fl2 = New-Object System.Collections.Generic.List[string]
+    foreach ($f in $base.statusFlags) { $fl2.Add($f) }
+    $wn2 = New-Object System.Collections.Generic.List[string]
+    foreach ($w in $base.warnings) { $wn2.Add($w) }
+    if ($conflicts.Count -gt 0) {
+        if (-not $fl2.Contains('README_CONFLICT')) { $fl2.Add('README_CONFLICT') }
+        $wn2.Add("Multiple local README files disagree on [$($conflicts -join ', ')] ($($allSources -join '; ')). Withholding automatic comparisons for conflicting categories; pass -ReadmePath to select one.")
+    }
+    $totPwd = 0; foreach ($prItem in $parsedList) { $totPwd += [int]$prItem.passwordLinesRedacted }
+    $pSt2 = Resolve-ReadmePrimaryStatus -Flags @($fl2)
+    return [pscustomobject]@{
+        schemaVersion         = 1
+        status                = $pSt2
+        source                = ($allSources -join '; ')
+        candidates            = @($allSources)
+        you                   = if ($conflicts.Contains('admins') -or $conflicts.Contains('users')) { $null } else { $base.you }
+        admins                = if ($conflicts.Contains('admins'))   { @() } else { @($base.admins) }
+        users                 = if ($conflicts.Contains('users'))    { @() } else { @($base.users) }
+        criticalServices      = if ($conflicts.Contains('services')) { @() } else { @($base.criticalServices) }
+        mappedServices        = if ($conflicts.Contains('services')) { @() } else { @($base.mappedServices) }
+        protectedFeatures     = if ($conflicts.Contains('services')) { @() } else { @($base.protectedFeatures) }
+        firewallKeywords      = if ($conflicts.Contains('services')) { @() } else { @($base.firewallKeywords) }
+        unrecognizedServices  = if ($conflicts.Contains('services')) { @() } else { @($base.unrecognizedServices) }
+        passwordLinesRedacted = $totPwd
+        statusFlags           = @($fl2)
+        warnings              = @($wn2)
+        explicitEmptyAdmins   = $base.explicitEmptyAdmins
+        explicitEmptyUsers    = $base.explicitEmptyUsers
+        explicitEmptyServices = $base.explicitEmptyServices
+        hasAuthorizedText     = $true
+        conflictCategories    = @($conflicts)
+        remoteUrls            = @($remoteUrls)
+    }
+}
+
+function Test-PossibleRename {
+    param([string]$AccountA, [string]$AccountB)
+    $tA = @(([string]$AccountA).ToLowerInvariant() -split '[._-]' | Where-Object { $_.Length -ge 4 })
+    $tB = @(([string]$AccountB).ToLowerInvariant() -split '[._-]' | Where-Object { $_.Length -ge 4 })
+    foreach ($x in $tA) {
+        if ($tB -contains $x) { return $true }
+    }
+    return $false
+}
+
+function Register-ProtectedServicesFromReadme {
+    param($ReadmeObj, [string[]]$ExtraCritical)
+    if ($ReadmeObj) {
+        foreach ($s in @($ReadmeObj.mappedServices))    { if ($s) { [void]$script:ProtectedServices.Add($s) } }
+        foreach ($f in @($ReadmeObj.protectedFeatures)) { if ($f) { [void]$script:ProtectedFeatures.Add($f) } }
+        if ($ReadmeObj.source -and $ReadmeObj.statusFlags -notcontains 'README_MISSING' -and $ReadmeObj.statusFlags -notcontains 'README_SKIPPED') {
+            $script:engineRx     = $script:ScoringPathRx
+            $script:engineUserRx = $script:ScoringUserRx
+        }
+    }
+    foreach ($rawSvc in @($ExtraCritical)) {
+        if (-not $rawSvc) { continue }
+        $m = Map-CriticalServiceName -Label $rawSvc
+        if ($m.Matched) {
+            foreach ($s in $m.Services) { [void]$script:ProtectedServices.Add($s) }
+            foreach ($f in $m.Features) { [void]$script:ProtectedFeatures.Add($f) }
+        } else {
+            [void]$script:ProtectedServices.Add($rawSvc.Trim())
+        }
+    }
+    if ($ExportReadmeJson -and $ReadmeObj) {
+        try {
+            $exportObj = ConvertTo-ReadmeContractObject -ReadmeObj $ReadmeObj
+            $exportObj | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $ExportReadmeJson -Encoding UTF8
+            if (-not $ParseReadmeOnly) { Write-Log "  [INFO] README: Exported parsed JSON to $ExportReadmeJson" 'Cyan' }
+        } catch {
+            if (-not $ParseReadmeOnly) { Write-Log "  [WARN] README: Could not export JSON to $ExportReadmeJson - $($_.Exception.Message)" 'Yellow' }
+        }
+    }
+}
+
+function Invoke-ReadmeAudit {
+    param($ReadmeObj)
+    if (-not $ReadmeObj) { return }
+    if ($ReadmeObj.status -eq 'README_SKIPPED' -or $ReadmeObj.statusFlags -contains 'README_SKIPPED') {
+        Add-AuditResult 'INFO' 'README' 'Auto-discovery skipped (-NoReadme)'
+        return
+    }
+    Add-AuditResult 'INFO' 'README' ("README_STATUS: {0}  SOURCE: {1}" -f $ReadmeObj.status, $(if ($ReadmeObj.source) { $ReadmeObj.source } else { '(none)' }))
+    foreach ($w in @($ReadmeObj.warnings)) { Add-AuditResult 'WARN' 'README' $w }
+    if ($ReadmeObj.status -in 'README_MISSING', 'README_ERROR' -or $ReadmeObj.statusFlags -contains 'README_REMOTE_URL' -or $ReadmeObj.statusFlags -contains 'README_FORMAT') { return }
+
+    if ($ReadmeObj.you) { Add-AuditResult 'INFO' 'README' "README_YOU (protected operator): $($ReadmeObj.you)" }
+    Add-AuditResult 'INFO' 'README' ("README_ADMINS ({0}): {1}" -f $ReadmeObj.admins.Count, $(if ($ReadmeObj.admins.Count) { $ReadmeObj.admins -join ', ' } else { '(none)' }))
+    Add-AuditResult 'INFO' 'README' ("README_USERS ({0}): {1}" -f $ReadmeObj.users.Count, $(if ($ReadmeObj.users.Count) { $ReadmeObj.users -join ', ' } else { '(none)' }))
+    Add-AuditResult 'INFO' 'README' ("README_SERVICES ({0}): {1}" -f $ReadmeObj.criticalServices.Count, $(if ($ReadmeObj.criticalServices.Count) { $ReadmeObj.criticalServices -join ', ' } else { 'none found' }))
+
+    # Critical Services status check
+    if ($ReadmeObj.conflictCategories -notcontains 'services') {
+        foreach ($ms in @($ReadmeObj.mappedServices)) {
+            $svc = Get-Service -Name $ms -ErrorAction SilentlyContinue
+            if (-not $svc) { Add-AuditResult 'FAIL' 'README/Service' "Critical service '$ms' is NOT installed" }
+            elseif ($svc.Status -ne 'Running' -or $svc.StartType -eq 'Disabled') { Add-AuditResult 'FAIL' 'README/Service' "Critical service '$ms' is $($svc.Status)/$($svc.StartType) (expected Running)" }
+            else { Add-AuditResult 'PASS' 'README/Service' "Critical service '$ms' is Running ($($svc.StartType))" }
+        }
+    }
+
+    # Account comparison (report-only - NEVER auto-deletes or resets passwords)
+    $canCompareAdmins = ($ReadmeObj.conflictCategories -notcontains 'admins') -and ($ReadmeObj.admins.Count -gt 0 -or $ReadmeObj.explicitEmptyAdmins)
+    $canCompareUsers  = ($ReadmeObj.conflictCategories -notcontains 'users')  -and ($ReadmeObj.users.Count -gt 0 -or $ReadmeObj.explicitEmptyUsers)
+    if (-not $canCompareAdmins -and -not $canCompareUsers) { return }
+
+    $authAdmins = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $authAll    = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($a in @($ReadmeObj.admins)) { [void]$authAdmins.Add($a); [void]$authAll.Add($a) }
+    foreach ($u in @($ReadmeObj.users))  { [void]$authAll.Add($u) }
+
+    $hostUsers  = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $hostAdmins = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $hostEnabled = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+
+    if ($isDC) {
+        Import-Module ActiveDirectory -ErrorAction SilentlyContinue
+        if (Get-Command Get-ADUser -ErrorAction SilentlyContinue) {
+            foreach ($u in @(Get-ADUser -Filter * -Properties Enabled, ObjectClass -ErrorAction SilentlyContinue)) {
+                if ($u.SamAccountName -eq 'krbtgt' -or $u.SamAccountName -like '*$' -or $u.SID.Value -match '-(500|501|502|503|504)$' -or $u.ObjectClass -eq 'msDS-GroupManagedServiceAccount') { continue }
+                if ($u.SamAccountName -match $script:ScoringUserRx) { Add-AuditResult 'INFO' 'README/Account' "Scoring-engine AD account '$($u.SamAccountName)' protected (excluded from unauthorized list)"; continue }
+                [void]$hostUsers.Add($u.SamAccountName)
+                if ($u.Enabled) { [void]$hostEnabled.Add($u.SamAccountName) }
+            }
+            $domSid = (Get-ADDomain -ErrorAction SilentlyContinue).DomainSID.Value
+            foreach ($grpId in @('S-1-5-32-544', "$domSid-512")) {
+                foreach ($gm in @(Get-ADGroupMember -Identity $grpId -ErrorAction SilentlyContinue | Where-Object { $_.objectClass -eq 'user' })) {
+                    if ($gm.SID.Value -match '-(500|502)$' -or $gm.SamAccountName -match $script:ScoringUserRx) { continue }
+                    [void]$hostAdmins.Add($gm.SamAccountName)
+                }
+            }
+        }
+    } elseif (Get-Command Get-LocalUser -ErrorAction SilentlyContinue) {
+        foreach ($u in @(Get-LocalUser -ErrorAction SilentlyContinue)) {
+            if ($u.SID.Value -match '-(500|501|503|504)$') { continue }
+            if ($u.Name -match $script:ScoringUserRx) { Add-AuditResult 'INFO' 'README/Account' "Scoring-engine account '$($u.Name)' protected (excluded from unauthorized list)"; continue }
+            [void]$hostUsers.Add($u.Name)
+            if ($u.Enabled) { [void]$hostEnabled.Add($u.Name) }
+        }
+        $admGrp = Get-LocalGroup -SID 'S-1-5-32-544' -ErrorAction SilentlyContinue
+        if ($admGrp) {
+            foreach ($gm in @(Get-LocalGroupMember -Group $admGrp -ErrorAction SilentlyContinue | Where-Object { $_.ObjectClass -eq 'User' })) {
+                $short = ($gm.Name -split '\\')[-1]
+                if ($gm.SID.Value -match '-500$' -or $short -match $script:ScoringUserRx) { continue }
+                [void]$hostAdmins.Add($short)
+            }
+        }
+    }
+
+    $unlistedUsers = New-Object System.Collections.Generic.List[string]
+    $missingUsers  = New-Object System.Collections.Generic.List[string]
+
+    if ($canCompareAdmins) {
+        foreach ($ha in $hostAdmins) {
+            if (-not $authAdmins.Contains($ha) -and $ha -ine $ReadmeObj.you) {
+                Add-AuditResult 'FAIL' 'README/Admin' "UNLISTED_ADMIN: '$ha' is in Administrators but not in README Authorized Administrators (review manually)"
+            }
+        }
+        foreach ($ra in $authAdmins) {
+            if (-not $hostUsers.Contains($ra)) { [void]$missingUsers.Add($ra) }
+            elseif (-not $hostAdmins.Contains($ra)) { Add-AuditResult 'WARN' 'README/Admin' "WRONG_GROUP: Authorized admin '$ra' is not a member of Administrators" }
+        }
+    }
+    if ($canCompareUsers -and $canCompareAdmins) {
+        foreach ($hu in $hostEnabled) {
+            if (-not $authAll.Contains($hu)) { $unlistedUsers.Add($hu) }
+        }
+        foreach ($ru in $authAll) {
+            if (-not $hostUsers.Contains($ru)) { if (-not $missingUsers.Contains($ru)) { $missingUsers.Add($ru) } }
+            elseif (-not $hostEnabled.Contains($ru)) { Add-AuditResult 'WARN' 'README/Account' "DISABLED_AUTHORIZED: '$ru' is listed in README but currently disabled" }
+        }
+        foreach ($uu in $unlistedUsers) {
+            $renameMatch = $null
+            foreach ($mu in $missingUsers) { if (Test-PossibleRename -AccountA $uu -AccountB $mu) { $renameMatch = $mu; break } }
+            if ($renameMatch) {
+                Add-AuditResult 'WARN' 'README/Account' "POSSIBLE_RENAMED_USER: host '$uu' may be README user '$renameMatch' (review manually; never delete and recreate)"
+            } else {
+                Add-AuditResult 'FAIL' 'README/Account' "UNLISTED_USER: enabled account '$uu' is not listed in README (review manually)"
+            }
+        }
+        foreach ($mu in $missingUsers) {
+            $paired = $false
+            foreach ($uu in $unlistedUsers) { if (Test-PossibleRename -AccountA $uu -AccountB $mu) { $paired = $true; break } }
+            if (-not $paired) { Add-AuditResult 'WARN' 'README/Account' "MISSING_USER: README account '$mu' was not found on host" }
+        }
+    }
+}
+
 # ------------------------------------------------------------------ SERVER 2022 READ-ONLY AUDIT ENGINE
 function Invoke-Server2022Audit {
     Write-Step 'WINDOWS SERVER 2022 READ-ONLY SECURITY & ROLE AUDIT (zero system changes)'
     if (-not $isAdmin) {
         Write-Log '  [WARN] Not running as Administrator - some Server checks (secedit, auditpol, TaskCache, IIS, ADCS) require elevation.' 'Yellow'
     }
+    if ($script:ReadmeData) { Invoke-ReadmeAudit -ReadmeObj $script:ReadmeData }
 
     $instType = Get-RegValSafe 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' 'InstallationType'
     Add-AuditResult 'INFO' 'Server' "InstallType=$instType  Role=$resolvedProfile  DomainJoined=$inDomain  Build=$buildNum"
@@ -1058,55 +1802,99 @@ if ($Rollback) {
     }
     Write-Host "== Rollback from: $rbPath" -ForegroundColor Cyan
     if (-not (Test-Path -LiteralPath $rbPath)) { Write-Host "[ERROR] Backup folder not found: $rbPath" -ForegroundColor Red; exit 1 }
+
+    $rbFails = 0
     $manifestPath = Join-Path $rbPath 'reg-manifest.json'
-    if (Test-Path -LiteralPath $manifestPath) {
-        $rawJson = Get-Content -LiteralPath $manifestPath -Raw
-        $items = if ($rawJson -and $rawJson.Trim()) { @($rawJson | ConvertFrom-Json | Where-Object { $null -ne $_ }) } else { @() }
-        [array]::Reverse($items)
-        foreach ($it in $items) {
+    $rbFails += (Invoke-RegManifestRestore -ManifestPath $manifestPath)
+
+    $svcManifest = Join-Path $rbPath 'services-manifest.json'
+    if (Test-Path -LiteralPath $svcManifest) {
+        $rawSvc = Get-Content -LiteralPath $svcManifest -Raw
+        $svcItems = if ($rawSvc -and $rawSvc.Trim()) { @($rawSvc | ConvertFrom-Json | Where-Object { $null -ne $_ }) } else { @() }
+        [array]::Reverse($svcItems)
+        foreach ($si in $svcItems) {
             try {
-                $dispName = if ($it.Name -eq '') { '(default)' } else { $it.Name }
-                if (-not $it.Existed) {
-                    $wk = Open-RegKey -Path $it.Path -Writable $true -Create $false
-                    if ($wk) { try { $wk.DeleteValue($it.Name, $false) } finally { $wk.Dispose() } }
-                    Write-Host "  [RESTORED] removed $($it.Path)\$dispName" -ForegroundColor Green
-                } else {
-                    $wk = Open-RegKey -Path $it.Path -Writable $true -Create $true
-                    try {
-                        $kind = ConvertTo-RegKind $it.OldKind
-                        $val  = switch ($it.OldKind) {
-                            'MultiString' { [string[]]@($it.OldValue | ForEach-Object { [string]$_ }) }
-                            'Binary'      { [byte[]]@($it.OldValue | ForEach-Object { [byte]$_ }) }
-                            'DWord'       { ConvertTo-DWordInt32 $it.OldValue }
-                            'QWord'       { [int64]$it.OldValue }
-                            default       { [string]$it.OldValue }
-                        }
-                        $wk.SetValue($it.Name, $val, $kind)
-                    } finally { $wk.Dispose() }
-                    Write-Host "  [RESTORED] $($it.Path)\$dispName" -ForegroundColor Green
-                }
-            } catch { Write-Host "  [FAILED] $($it.Path)\$($it.Name): $($_.Exception.Message)" -ForegroundColor Red }
+                if ($si.OldStartType) { Set-Service -Name $si.Name -StartupType $si.OldStartType -ErrorAction Stop }
+                if ($si.OldStatus -eq 'Running') { Start-Service -Name $si.Name -ErrorAction Stop }
+                Write-Host "  [RESTORED] service $($si.Name) -> $($si.OldStartType)/$($si.OldStatus)" -ForegroundColor Green
+            } catch {
+                $rbFails++
+                Write-Host "  [FAILED] service $($si.Name): $($_.Exception.Message)" -ForegroundColor Red
+            }
         }
     }
+
     $secBak = Join-Path $rbPath 'secpol-before.inf'
-    if (Test-Path -LiteralPath $secBak -and -not $isDC) { & $exeSecedit /configure /db (Join-Path $rbPath 'undo.sdb') /cfg $secBak /quiet | Out-Null; Write-Host "  [RESTORED] security policy (exit $LASTEXITCODE)" -ForegroundColor Green }
+    if ((Test-Path -LiteralPath $secBak) -and -not $isDC) {
+        & $exeSecedit /configure /db (Join-Path $rbPath 'undo.sdb') /cfg $secBak /quiet | Out-Null
+        if ($LASTEXITCODE -ne 0) { $rbFails++; Write-Host "  [FAILED] security policy restore (exit $LASTEXITCODE)" -ForegroundColor Red }
+        else { Write-Host '  [RESTORED] security policy (exit 0)' -ForegroundColor Green }
+    }
     $audBak = Join-Path $rbPath 'auditpol-before.csv'
-    if (Test-Path -LiteralPath $audBak) { & $exeAuditpol /restore /file:$audBak | Out-Null; Write-Host "  [RESTORED] audit policy (exit $LASTEXITCODE)" -ForegroundColor Green }
+    if (Test-Path -LiteralPath $audBak) {
+        & $exeAuditpol /restore /file:$audBak | Out-Null
+        if ($LASTEXITCODE -ne 0) { $rbFails++; Write-Host "  [FAILED] audit policy restore (exit $LASTEXITCODE)" -ForegroundColor Red }
+        else { Write-Host '  [RESTORED] audit policy (exit 0)' -ForegroundColor Green }
+    }
     $fwBak = Join-Path $rbPath 'firewall-before.wfw'
-    if (Test-Path -LiteralPath $fwBak) { & $exeNetsh advfirewall import $fwBak | Out-Null; Write-Host "  [RESTORED] firewall (exit $LASTEXITCODE)" -ForegroundColor Green }
+    if (Test-Path -LiteralPath $fwBak) {
+        & $exeNetsh advfirewall import $fwBak | Out-Null
+        if ($LASTEXITCODE -ne 0) { $rbFails++; Write-Host "  [FAILED] firewall restore (exit $LASTEXITCODE)" -ForegroundColor Red }
+        else { Write-Host '  [RESTORED] firewall (exit 0)' -ForegroundColor Green }
+    }
     $polBak = Join-Path $rbPath 'local-Registry.pol'
-    if (Test-Path -LiteralPath $polBak) { Copy-Item -LiteralPath $polBak -Destination (Join-Path $sys32 'GroupPolicy\Machine\Registry.pol') -Force; Write-Host '  [RESTORED] local GroupPolicy Registry.pol' -ForegroundColor Green }
+    if (Test-Path -LiteralPath $polBak) {
+        try {
+            Copy-Item -LiteralPath $polBak -Destination (Join-Path $sys32 'GroupPolicy\Machine\Registry.pol') -Force -ErrorAction Stop
+            Write-Host '  [RESTORED] local GroupPolicy Registry.pol' -ForegroundColor Green
+        } catch { $rbFails++; Write-Host "  [FAILED] local GroupPolicy Registry.pol: $($_.Exception.Message)" -ForegroundColor Red }
+    }
     $gptBak = Join-Path $rbPath 'local-gpt.ini'
-    if (Test-Path -LiteralPath $gptBak) { Copy-Item -LiteralPath $gptBak -Destination (Join-Path $sys32 'GroupPolicy\gpt.ini') -Force; Write-Host '  [RESTORED] local GroupPolicy gpt.ini' -ForegroundColor Green }
+    if (Test-Path -LiteralPath $gptBak) {
+        try {
+            Copy-Item -LiteralPath $gptBak -Destination (Join-Path $sys32 'GroupPolicy\gpt.ini') -Force -ErrorAction Stop
+            Write-Host '  [RESTORED] local GroupPolicy gpt.ini' -ForegroundColor Green
+        } catch { $rbFails++; Write-Host "  [FAILED] local GroupPolicy gpt.ini: $($_.Exception.Message)" -ForegroundColor Red }
+    }
+    $adManifest = Join-Path $rbPath 'ad-manifest.json'
+    if (Test-Path -LiteralPath $adManifest) {
+        Write-Host "  [NOTE] Domain-wide AD changes were recorded in $adManifest (and any GPO backup in gpo-backups). Review and restore AD/GPO manually via Restore-GPO / Set-ADObject if needed." -ForegroundColor Yellow
+    }
     & $exeGpupdate /force | Out-Null
-    Write-Host 'Rollback finished. Reboot if LSA/kernel/feature settings were reverted.' -ForegroundColor Cyan
+    if ($rbFails -gt 0) {
+        Write-Host "Rollback finished with $rbFails failure(s). Review errors above." -ForegroundColor Red
+        exit 1
+    }
+    Write-Host 'Rollback finished cleanly (0 failures). Reboot if LSA/kernel/feature settings were reverted.' -ForegroundColor Cyan
     exit 0
 }
 
-# ------------------------------------------------------------------ BANNER & LOGGING
+# ------------------------------------------------------------------ OFFLINE README LOAD & BANNER
+$script:ReadmeData = Find-ScenarioReadme -ExplicitPath $ReadmePath -DisableAutoDiscovery:$NoReadme
+Register-ProtectedServicesFromReadme -ReadmeObj $script:ReadmeData -ExtraCritical $CriticalService
+
+if ($ParseReadmeOnly) {
+    $contract = ConvertTo-ReadmeContractObject -ReadmeObj $script:ReadmeData
+    if ($ReadmeJson) {
+        Write-Output ($contract | ConvertTo-Json -Depth 5)
+    } else {
+        Write-Host ("README_STATUS: {0}" -f $contract.Status) -ForegroundColor Cyan
+        Write-Host ("README_SOURCE: {0}" -f $(if ($contract.Path) { $contract.Path } else { '(none)' }))
+        if ($contract.You) { Write-Host ("README_YOU: {0}" -f $contract.You) }
+        Write-Host ("README_ADMINS ({0}): {1}" -f $contract.AuthorizedAdmins.Count, ($contract.AuthorizedAdmins -join ', '))
+        Write-Host ("README_USERS ({0}): {1}" -f $contract.AuthorizedUsers.Count, ($contract.AuthorizedUsers -join ', '))
+        Write-Host ("README_SERVICES ({0}): {1}" -f $contract.CriticalServices.Count, $(if ($contract.CriticalServices.Count) { $contract.CriticalServices -join ', ' } else { 'none found' }))
+        Write-Host ("README_SERVICE_NAMES: {0}" -f ($contract.ServiceNames -join ', '))
+        Write-Host ("README_FIREWALL_KEYWORDS: {0}" -f ($contract.FirewallKeywords -join ', '))
+        Write-Host ("README_PASSWORDS_REDACTED: {0}" -f $contract.PasswordLinesRedacted)
+        foreach ($n in @($contract.Notes)) { Write-Host ("  [NOTE] {0}" -f $n) -ForegroundColor Yellow }
+    }
+    if ($contract.Status -eq 'README_ERROR') { exit 1 } else { exit 0 }
+}
+
 $modeLabel = if ($AuditOnly) { 'AUDIT ONLY (read-only)' } elseif ($dryRun) { 'AUDIT + DRY-RUN PREVIEW (pass -Apply to enforce)' } else { 'APPLY MODE' }
 Write-Log "Windows Server 2022 Defense v$ScriptVersion  [$modeLabel]" 'Cyan'
-Write-Log "Profile: $resolvedProfile   DomainJoined: $inDomain   RDP Session: $isRdpSess   OS: $($osInfo.Caption) (build $buildNum)   User: $meName"
+Write-Log "Profile: $resolvedProfile   DomainJoined: $inDomain   RDP Session: $isRdpSess   AllowDomainChanges: $([bool]$AllowDomainChanges)   OS: $($osInfo.Caption) (build $buildNum)   User: $meName"
 if ($productType -ne 1 -and $buildNum -ne 20348) {
     Write-Log "  [INFO] Tuned for Windows Server 2022 (build 20348); running on build $buildNum." 'Yellow'
 }
@@ -1126,30 +1914,50 @@ if ($AuditOnly) {
     if ($script:AuditStats.Fail -gt 0) { exit 1 } else { exit 0 }
 }
 
-# ------------------------------------------------------------------ BACKUP (APPLY MODE)
+# ------------------------------------------------------------------ BACKUP (APPLY MODE - FAIL CLOSED)
 Write-Step 'Backup current server configuration (ACL-locked to SYSTEM + Administrators)'
 if (-not $dryRun) {
-    Ensure-LockedDir -Path $backupRoot
-    Ensure-LockedDir -Path $backupDir
-    $script:LogFile = Join-Path $backupDir 'server2022-harden.log'
-    $script:LogLines | ForEach-Object { Add-Content -LiteralPath $script:LogFile -Value $_ -Encoding UTF8 }
-    & $exeSecedit  /export /cfg (Join-Path $backupDir 'secpol-before.inf') /quiet | Out-Null
-    & $exeAuditpol /backup /file:(Join-Path $backupDir 'auditpol-before.csv') | Out-Null
-    & $exeNetsh    advfirewall export (Join-Path $backupDir 'firewall-before.wfw') | Out-Null
-    $lpolSrc = Join-Path $sys32 'GroupPolicy\Machine\Registry.pol'
-    $lgptSrc = Join-Path $sys32 'GroupPolicy\gpt.ini'
-    if (Test-Path -LiteralPath $lpolSrc) { Copy-Item -LiteralPath $lpolSrc -Destination (Join-Path $backupDir 'local-Registry.pol') -Force }
-    if (Test-Path -LiteralPath $lgptSrc) { Copy-Item -LiteralPath $lgptSrc -Destination (Join-Path $backupDir 'local-gpt.ini') -Force }
-    Write-Log "  Backup directory (restricted ACL): $backupDir" 'Green'
-    Write-Log "  Rollback command: .\Windows-Server-2022.ps1 -Rollback Latest" 'DarkGray'
+    try {
+        Ensure-LockedDir -Path $backupRoot
+        Ensure-LockedDir -Path $backupDir
+        $script:LogFile = Join-Path $backupDir 'server2022-harden.log'
+        $script:LogLines | ForEach-Object { Add-Content -LiteralPath $script:LogFile -Value $_ -Encoding UTF8 }
+        Save-JsonManifest -FileName 'reg-manifest.json' -Items $script:RegHistory
+        Save-JsonManifest -FileName 'services-manifest.json' -Items $script:ServiceHistory
+
+        $secOut = Join-Path $backupDir 'secpol-before.inf'
+        & $exeSecedit /export /cfg $secOut /quiet | Out-Null
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $secOut) -or (Get-Item -LiteralPath $secOut).Length -le 0) {
+            throw "secedit /export backup failed (exit $LASTEXITCODE)"
+        }
+        $audOut = Join-Path $backupDir 'auditpol-before.csv'
+        & $exeAuditpol /backup /file:$audOut | Out-Null
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $audOut) -or (Get-Item -LiteralPath $audOut).Length -le 0) {
+            throw "auditpol /backup failed (exit $LASTEXITCODE)"
+        }
+        $fwOut = Join-Path $backupDir 'firewall-before.wfw'
+        & $exeNetsh advfirewall export $fwOut | Out-Null
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $fwOut) -or (Get-Item -LiteralPath $fwOut).Length -le 0) {
+            throw "netsh advfirewall export failed (exit $LASTEXITCODE)"
+        }
+        $lpolSrc = Join-Path $sys32 'GroupPolicy\Machine\Registry.pol'
+        $lgptSrc = Join-Path $sys32 'GroupPolicy\gpt.ini'
+        if (Test-Path -LiteralPath $lpolSrc) { Copy-Item -LiteralPath $lpolSrc -Destination (Join-Path $backupDir 'local-Registry.pol') -Force -ErrorAction Stop }
+        if (Test-Path -LiteralPath $lgptSrc) { Copy-Item -LiteralPath $lgptSrc -Destination (Join-Path $backupDir 'local-gpt.ini') -Force -ErrorAction Stop }
+        Write-Log "  Backup verified (restricted ACL): $backupDir" 'Green'
+        Write-Log "  Rollback command: .\Windows-Server-2022.ps1 -Rollback Latest" 'DarkGray'
+    } catch {
+        Write-Log "  [ERROR] Pre-change backup failed - aborting -Apply before modifying any system settings: $($_.Exception.Message)" 'Red'
+        exit 1
+    }
 } else {
-    Write-Log "  [DRY-RUN] would create ACL-locked backup at $backupDir" 'Yellow'
+    Write-Log "  [DRY-RUN] would create and verify ACL-locked backup at $backupDir" 'Yellow'
 }
 
 # ------------------------------------------------------------------ 1. ACCOUNT POLICY & SURGICAL USER RIGHTS
 Write-Step 'Account policy (password, lockout) & surgical user rights'
 if ($isDC) {
-    if ($GpoScope -eq 'DefaultPoliciesOnly') {
+    if ($GpoScope -eq 'DefaultPoliciesOnly' -and $AllowDomainChanges) {
         try {
             Import-Module ActiveDirectory -ErrorAction Stop
             Import-Module GroupPolicy -ErrorAction Stop
@@ -1207,7 +2015,7 @@ if ($isDC) {
             }
         } catch { $script:FailCount++; Write-Log "  [FAILED] Default Domain Policy update: $($_.Exception.Message)" 'Red' }
     } else {
-        Write-Log '  Domain Controller detected: skipping automatic Default Domain Policy edit (pass -GpoScope DefaultPoliciesOnly to update via PDC Emulator).' 'Yellow'
+        Write-Log '  [SKIP-AD] Domain Controller detected: skipping Default Domain Policy edit (requires both -AllowDomainChanges and -GpoScope DefaultPoliciesOnly).' 'Yellow'
     }
 } elseif ($isAdmin) {
     $tmpSec = Join-Path $env:TEMP "ws22-secpol-$stamp.inf"
@@ -1461,37 +2269,50 @@ if (-not $isDC) {
     Remove-HardenedReg $LSA 'DsrmAdminLogonBehavior'
     Remove-HardenedReg 'HKLM:\SYSTEM\CurrentControlSet\Services\Netlogon\Parameters' 'VulnerableChannelAllowList'
 
-    Import-Module ActiveDirectory -ErrorAction SilentlyContinue
-    if (Get-Command Get-ADDomain -ErrorAction SilentlyContinue) {
-        $domObj = Get-ADDomain -ErrorAction SilentlyContinue
-        if ($domObj) {
-            $dsPath = "CN=Directory Service,CN=Windows NT,CN=Services,$((Get-ADRootDSE).configurationNamingContext)"
-            $dsh = (Get-ADObject $dsPath -Properties dsHeuristics -ErrorAction SilentlyContinue).dsHeuristics
-            if ($dsh -and $dsh.Length -ge 7 -and $dsh[6] -eq '2') {
-                $newDsh = $dsh.Substring(0, 6) + '0' + $dsh.Substring(7)
-                Invoke-Action "clear anonymous LDAP flag in dsHeuristics ('$dsh')" {
-                    if ($newDsh -match '^0+$') { Set-ADObject $dsPath -Clear dsHeuristics -ErrorAction Stop }
-                    else { Set-ADObject $dsPath -Replace @{ dsHeuristics = $newDsh } -ErrorAction Stop }
+    if (-not $AllowDomainChanges) {
+        Write-Log '  [SKIP-AD] Domain-wide AD changes (dsHeuristics, MachineAccountQuota, Pre-Win2000 group, SYSVOL/NETLOGON shares) skipped by default; pass -AllowDomainChanges to apply.' 'Yellow'
+    } else {
+        Import-Module ActiveDirectory -ErrorAction SilentlyContinue
+        if (Get-Command Get-ADDomain -ErrorAction SilentlyContinue) {
+            $domObj = Get-ADDomain -ErrorAction SilentlyContinue
+            if ($domObj) {
+                $dsPath = "CN=Directory Service,CN=Windows NT,CN=Services,$((Get-ADRootDSE).configurationNamingContext)"
+                $dsh = (Get-ADObject $dsPath -Properties dsHeuristics -ErrorAction SilentlyContinue).dsHeuristics
+                if ($dsh -and $dsh.Length -ge 7 -and $dsh[6] -eq '2') {
+                    $newDsh = $dsh.Substring(0, 6) + '0' + $dsh.Substring(7)
+                    $script:AdHistory.Add([pscustomobject]@{ Kind = 'ADObject'; Identity = $dsPath; Attribute = 'dsHeuristics'; OldValue = $dsh })
+                    Save-JsonManifest -FileName 'ad-manifest.json' -Items $script:AdHistory
+                    Invoke-Action "clear anonymous LDAP flag in dsHeuristics ('$dsh')" {
+                        if ($newDsh -match '^0+$') { Set-ADObject $dsPath -Clear dsHeuristics -ErrorAction Stop }
+                        else { Set-ADObject $dsPath -Replace @{ dsHeuristics = $newDsh } -ErrorAction Stop }
+                    }
                 }
-            }
-            $maq = (Get-ADObject $domObj.DistinguishedName -Properties 'ms-DS-MachineAccountQuota' -ErrorAction SilentlyContinue).'ms-DS-MachineAccountQuota'
-            if ($maq -gt 0) {
-                Invoke-Action "set ms-DS-MachineAccountQuota $maq -> 0" { Set-ADDomain -Identity $domObj -Replace @{ 'ms-DS-MachineAccountQuota' = 0 } -ErrorAction Stop }
-            }
-            $pw2k = Get-ADGroup -Identity 'S-1-5-32-554' -Properties member -ErrorAction SilentlyContinue
-            if ($pw2k) {
-                foreach ($m in @($pw2k.member | Where-Object { $_ -match '^CN=(S-1-1-0|S-1-5-7),' })) {
-                    $m2 = $m; Invoke-Action "remove Everyone/Anonymous ($m2) from Pre-Windows 2000 Compatible Access" { Set-ADGroup -Identity $pw2k -Remove @{ member = $m2 } -ErrorAction Stop }
+                $maq = (Get-ADObject $domObj.DistinguishedName -Properties 'ms-DS-MachineAccountQuota' -ErrorAction SilentlyContinue).'ms-DS-MachineAccountQuota'
+                if ($maq -gt 0) {
+                    $script:AdHistory.Add([pscustomobject]@{ Kind = 'ADDomain'; Identity = $domObj.DistinguishedName; Attribute = 'ms-DS-MachineAccountQuota'; OldValue = $maq })
+                    Save-JsonManifest -FileName 'ad-manifest.json' -Items $script:AdHistory
+                    Invoke-Action "set ms-DS-MachineAccountQuota $maq -> 0" { Set-ADDomain -Identity $domObj -Replace @{ 'ms-DS-MachineAccountQuota' = 0 } -ErrorAction Stop }
+                }
+                $pw2k = Get-ADGroup -Identity 'S-1-5-32-554' -Properties member -ErrorAction SilentlyContinue
+                if ($pw2k) {
+                    foreach ($m in @($pw2k.member | Where-Object { $_ -match '^CN=(S-1-1-0|S-1-5-7),' })) {
+                        $m2 = $m
+                        $script:AdHistory.Add([pscustomobject]@{ Kind = 'ADGroupMember'; Identity = 'S-1-5-32-554'; RemovedMember = $m2 })
+                        Save-JsonManifest -FileName 'ad-manifest.json' -Items $script:AdHistory
+                        Invoke-Action "remove Everyone/Anonymous ($m2) from Pre-Windows 2000 Compatible Access" { Set-ADGroup -Identity $pw2k -Remove @{ member = $m2 } -ErrorAction Stop }
+                    }
                 }
             }
         }
-    }
-    foreach ($shn in 'SYSVOL', 'NETLOGON') {
-        foreach ($a in @(Get-SmbShareAccess -Name $shn -ErrorAction SilentlyContinue | Where-Object { $_.AccountName -match '^Everyone$' -and "$($_.AccessControlType)" -eq 'Allow' -and "$($_.AccessRight)" -in 'Full', 'Change' })) {
-            $sh2 = $shn
-            Invoke-Action "lock $sh2 share permission for Everyone -> Read" {
-                Revoke-SmbShareAccess -Name $sh2 -AccountName Everyone -Force -ErrorAction Stop | Out-Null
-                Grant-SmbShareAccess  -Name $sh2 -AccountName Everyone -AccessRight Read -Force -ErrorAction Stop | Out-Null
+        foreach ($shn in 'SYSVOL', 'NETLOGON') {
+            foreach ($a in @(Get-SmbShareAccess -Name $shn -ErrorAction SilentlyContinue | Where-Object { $_.AccountName -match '^Everyone$' -and "$($_.AccessControlType)" -eq 'Allow' -and "$($_.AccessRight)" -in 'Full', 'Change' })) {
+                $sh2 = $shn
+                $script:AdHistory.Add([pscustomobject]@{ Kind = 'SmbShareAccess'; Share = $sh2; Account = 'Everyone'; OldRight = [string]$a.AccessRight })
+                Save-JsonManifest -FileName 'ad-manifest.json' -Items $script:AdHistory
+                Invoke-Action "lock $sh2 share permission for Everyone -> Read" {
+                    Revoke-SmbShareAccess -Name $sh2 -AccountName Everyone -Force -ErrorAction Stop | Out-Null
+                    Grant-SmbShareAccess  -Name $sh2 -AccountName Everyone -AccessRight Read -Force -ErrorAction Stop | Out-Null
+                }
             }
         }
     }
@@ -1745,12 +2566,13 @@ Remove-HardenedReg $wu 'SetDisableUXWUAccess'
 foreach ($pv in 'PauseUpdatesExpiryTime', 'PauseFeatureUpdatesEndTime', 'PauseQualityUpdatesEndTime') { Remove-HardenedReg 'HKLM:\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings' $pv }
 foreach ($svc in 'wuauserv', 'UsoSvc', 'BITS') {
     $s = Get-Service -Name $svc -ErrorAction SilentlyContinue
-    if ($s -and $s.StartType -eq 'Disabled') { $s2 = $svc; Invoke-Action "set $s2 from Disabled to Manual" { Set-Service -Name $s2 -StartupType Manual -ErrorAction Stop } }
+    if ($s -and $s.StartType -eq 'Disabled') { Set-HardenedService -Name $svc -StartupType Manual -Label 'Windows Update dependency' }
 }
 
 if (-not $SkipFeatures -and $isAdmin) {
     if (Get-Command Uninstall-WindowsFeature -ErrorAction SilentlyContinue) {
         foreach ($sf in 'FS-SMB1', 'PowerShell-V2', 'Telnet-Client', 'TFTP-Client', 'Simple-TCPIP') {
+            if ($script:ProtectedFeatures.Contains($sf)) { Write-Log "  [PROTECTED] Kept Server feature $sf (listed in README / -CriticalService)" 'Cyan'; continue }
             $ft = Get-WindowsFeature -Name $sf -ErrorAction SilentlyContinue
             if ($ft -and $ft.Installed) { $sf2 = $sf; Invoke-Action "uninstall Server feature $sf2" { Uninstall-WindowsFeature -Name $sf2 -ErrorAction Stop | Out-Null } }
         }
@@ -1775,10 +2597,7 @@ if (-not $KeepServices) {
         if ($sharedPrinters.Count -eq 0) { $offServices['Spooler'] = 'Print Spooler (DC with no shared printers)' }
     }
     foreach ($n in @($offServices.Keys)) {
-        $s = Get-Service -Name $n -ErrorAction SilentlyContinue
-        if ($s -and ($s.StartType -ne 'Disabled' -or $s.Status -ne 'Stopped')) {
-            $n2 = $n; Invoke-Action "stop & disable $($offServices[$n]) ($n2)" { Stop-Service -Name $n2 -Force -ErrorAction SilentlyContinue; Set-Service -Name $n2 -StartupType Disabled -ErrorAction Stop }
-        }
+        Set-HardenedService -Name $n -StartupType Disabled -Stop -Label $offServices[$n]
     }
 }
 
@@ -1809,17 +2628,24 @@ if (-not $isDC -and (Get-Command Get-LocalUser -ErrorAction SilentlyContinue)) {
         }
     }
 } elseif ($isDC) {
-    Import-Module ActiveDirectory -ErrorAction SilentlyContinue
-    if (Get-Command Get-ADUser -ErrorAction SilentlyContinue) {
-        $g = Get-ADUser -Filter * -Properties Enabled -ErrorAction SilentlyContinue | Where-Object { $_.SID.Value -like '*-501' }
-        if ($g -and $g.Enabled) { Invoke-Action 'disable AD Guest account' { Disable-ADAccount -Identity $g -ErrorAction Stop } }
-        if (-not $SkipUserFlags) {
-            foreach ($u in @(Get-ADUser -Filter * -Properties DoesNotRequirePreAuth, AllowReversiblePasswordEncryption, TrustedForDelegation, userAccountControl -ErrorAction SilentlyContinue)) {
-                if ($u.SamAccountName -eq 'krbtgt' -or $u.SamAccountName -match $engineUserRx -or $u.SID.Value -match '-50[12]$') { continue }
-                if ($u.DoesNotRequirePreAuth)                  { Invoke-Action "AD $($u.SamAccountName): require Kerberos pre-auth" { Set-ADAccountControl $u -DoesNotRequirePreAuth $false -ErrorAction Stop } }
-                if ($u.AllowReversiblePasswordEncryption)      { Invoke-Action "AD $($u.SamAccountName): disable reversible encryption" { Set-ADUser $u -AllowReversiblePasswordEncryption $false -ErrorAction Stop } }
-                if ($u.TrustedForDelegation)                   { Invoke-Action "AD $($u.SamAccountName): disable unconstrained delegation" { Set-ADAccountControl $u -TrustedForDelegation $false -ErrorAction Stop } }
-                if ([int]$u.userAccountControl -band 0x200000) { Invoke-Action "AD $($u.SamAccountName): disable DES-only Kerberos" { Set-ADAccountControl $u -UseDESKeyOnly $false -ErrorAction Stop } }
+    if (-not $AllowDomainChanges) {
+        Write-Log '  [SKIP-AD] Active Directory account flag updates skipped by default; pass -AllowDomainChanges to apply.' 'Yellow'
+    } else {
+        Import-Module ActiveDirectory -ErrorAction SilentlyContinue
+        if (Get-Command Get-ADUser -ErrorAction SilentlyContinue) {
+            $g = Get-ADUser -Filter * -Properties Enabled -ErrorAction SilentlyContinue | Where-Object { $_.SID.Value -like '*-501' }
+            if ($g -and $g.Enabled) { Invoke-Action 'disable AD Guest account' { Disable-ADAccount -Identity $g -ErrorAction Stop } }
+            if (-not $SkipUserFlags) {
+                $youName = if ($script:ReadmeData) { $script:ReadmeData.you } else { $null }
+                foreach ($u in @(Get-ADUser -Filter * -Properties DoesNotRequirePreAuth, AllowReversiblePasswordEncryption, TrustedForDelegation, userAccountControl, ObjectClass -ErrorAction SilentlyContinue)) {
+                    if ($u.SamAccountName -eq 'krbtgt' -or $u.SamAccountName -like '*$' -or $u.ObjectClass -eq 'msDS-GroupManagedServiceAccount' -or
+                        $u.SamAccountName -match $engineUserRx -or $u.SID.Value -match '-(500|501|502|503|504)$' -or
+                        ($youName -and $u.SamAccountName -ieq $youName)) { continue }
+                    if ($u.DoesNotRequirePreAuth)                  { Invoke-Action "AD $($u.SamAccountName): require Kerberos pre-auth" { Set-ADAccountControl $u -DoesNotRequirePreAuth $false -ErrorAction Stop } }
+                    if ($u.AllowReversiblePasswordEncryption)      { Invoke-Action "AD $($u.SamAccountName): disable reversible encryption" { Set-ADUser $u -AllowReversiblePasswordEncryption $false -ErrorAction Stop } }
+                    if ($u.TrustedForDelegation)                   { Invoke-Action "AD $($u.SamAccountName): disable unconstrained delegation" { Set-ADAccountControl $u -TrustedForDelegation $false -ErrorAction Stop } }
+                    if ([int]$u.userAccountControl -band 0x200000) { Invoke-Action "AD $($u.SamAccountName): disable DES-only Kerberos" { Set-ADAccountControl $u -UseDESKeyOnly $false -ErrorAction Stop } }
+                }
             }
         }
     }
@@ -1849,7 +2675,9 @@ if ($GpoScope -ne 'None') {
 
 Write-Step 'Finish'
 if (-not $dryRun) {
-    ConvertTo-Json -InputObject @($script:RegHistory) -Depth 4 | Set-Content -LiteralPath (Join-Path $backupDir 'reg-manifest.json') -Encoding UTF8
+    Save-JsonManifest -FileName 'reg-manifest.json' -Items $script:RegHistory
+    Save-JsonManifest -FileName 'services-manifest.json' -Items $script:ServiceHistory
+    if ($script:AdHistory.Count -gt 0) { Save-JsonManifest -FileName 'ad-manifest.json' -Items $script:AdHistory }
     Invoke-Action 'refresh Group Policy (gpupdate /force)' { & $exeGpupdate /force | Out-Null }
     Write-Log "Summary: $script:ChangeCount change(s) applied, $script:FailCount failure(s)." $(if ($script:FailCount -eq 0) { 'Green' } else { 'Yellow' })
     Write-Log "Rollback: .\Windows-Server-2022.ps1 -Rollback Latest" 'Cyan'
